@@ -37,6 +37,33 @@
         and immediate <code>AbortController</code> cancellation for superseded streams.
       </p>
 
+      <section class="why-callout" aria-label="Why this lab exists and what it is useful for">
+        <div class="why-callout-grid">
+          <div class="why-callout-item">
+            <span class="why-label">Why this exists</span>
+            <p>
+              Re-running an entire multi-step pipeline on every keystroke wastes compute and allows slow, outdated async
+              responses to overwrite newer edits.
+            </p>
+          </div>
+          <div class="why-callout-item">
+            <span class="why-label">What it is good for</span>
+            <p>
+              Modeling multi-step text/prompt flows as a reactive <code>MutationObserver</code> DAG where unmodified
+              sibling branches reuse cached results and superseded streams cancel immediately via
+              <code>AbortController</code>.
+            </p>
+          </div>
+          <div class="why-callout-item">
+            <span class="why-label">What to try first</span>
+            <p>
+              Click <strong>1. Simulate Rapid Multi-Edit Burst</strong> and watch <code>abortedCount</code> and
+              <code>cacheHits</code> climb while stale async work is cancelled before corrupting state.
+            </p>
+          </div>
+        </div>
+      </section>
+
       <div class="concept-grid" aria-label="Architecture summary">
         <article class="concept-card">
           <h2>1. The Problem</h2>
