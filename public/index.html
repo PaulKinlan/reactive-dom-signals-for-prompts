@@ -378,6 +378,13 @@
           with <code>structuredClone</code> sibling caches and <code>AbortController</code> cancellation isolates dirty subgraphs
           and terminates stale streams immediately.
         </p>
+        <div class="blueprint-files" aria-label="Real implementation source files">
+          <span class="blueprint-files-label">Real source files:</span>
+          <a class="blueprint-file-link" href="https://github.com/PaulKinlan/reactive-dom-signals-for-prompts/blob/main/public/index.html" target="_blank" rel="noopener noreferrer">public/index.html</a>
+          <a class="blueprint-file-link" href="https://github.com/PaulKinlan/reactive-dom-signals-for-prompts/blob/main/public/lib/signal-dag.js" target="_blank" rel="noopener noreferrer">public/lib/signal-dag.js</a>
+          <a class="blueprint-file-link" href="https://github.com/PaulKinlan/reactive-dom-signals-for-prompts/blob/main/public/app.js" target="_blank" rel="noopener noreferrer">public/app.js</a>
+          <a class="blueprint-file-link" href="https://github.com/PaulKinlan/reactive-dom-signals-for-prompts/blob/main/src/worker.ts" target="_blank" rel="noopener noreferrer">src/worker.ts</a>
+        </div>
       </div>
       <div class="blueprint-compare">
         <div class="blueprint-col">
@@ -405,6 +412,47 @@ topicObserver.observe(topicSurface, { characterData: true, childList: true, subt
 // Only dirty nodes (node-outline -&gt; node-final-draft) re-run; node-compliance stays cached</code></pre>
         </div>
       </div>
+      <details class="blueprint-details blueprint-setup" open>
+        <summary>Complete Page Setup: Real Definition, HTML Markup &amp; Wiring</summary>
+        <p class="blueprint-setup-note">
+          Verbatim editable DOM signal and output targets in <code>public/index.html</code>, the full <code>DAG_SPEC</code> dependency graph and <code>planRecompute()</code> planner in <code>public/lib/signal-dag.js</code>, <code>MutationObserver</code> + <code>AbortController</code> NDJSON reader in <code>public/app.js</code>, and <code>createStepStreamResponse()</code> in <code>src/worker.ts</code>.
+        </p>
+        <pre class="code-view blueprint-code" tabindex="0"><code>&lt;!-- 1. Page HTML Setup (public/index.html) --&gt;
+&lt;div id="topic-surface" class="topic-surface" contenteditable="true" role="textbox"&gt;Incremental DOM invalidation for streaming prompt pipelines&lt;/div&gt;
+&lt;select id="audience-select"&gt;&lt;option value="browser-engineers"&gt;browser-engineers&lt;/option&gt;&lt;/select&gt;
+&lt;select id="constraints-select"&gt;&lt;option value="edge-latency-budget-150ms"&gt;edge-latency-budget-150ms&lt;/option&gt;&lt;/select&gt;
+&lt;pre tabindex="0" class="node-output"&gt;&lt;code id="out-node-outline"&gt;&lt;/code&gt;&lt;/pre&gt;
+&lt;pre tabindex="0" class="node-output"&gt;&lt;code id="out-node-compliance"&gt;&lt;/code&gt;&lt;/pre&gt;
+&lt;pre tabindex="0" class="node-output"&gt;&lt;code id="out-node-final-draft"&gt;&lt;/code&gt;&lt;/pre&gt;
+&lt;script type="module" src="/app.js"&gt;&lt;/script&gt;
+
+// 2. Concrete DAG_SPEC &amp; planRecompute() Contract (public/lib/signal-dag.js)
+export const COMPUTE_ORDER = Object.freeze(["node-outline", "node-compliance", "node-final-draft"]);
+export const DAG_SPEC = Object.freeze({
+  topic: Object.freeze({ id: "topic", kind: "signal", deps: Object.freeze([]), label: "Source: topic" }),
+  audience: Object.freeze({ id: "audience", kind: "signal", deps: Object.freeze([]), label: "Source: audience" }),
+  constraints: Object.freeze({ id: "constraints", kind: "signal", deps: Object.freeze([]), label: "Source: constraints" }),
+  "node-outline": Object.freeze({ id: "node-outline", kind: "compute", deps: Object.freeze(["topic", "audience"]), label: "node-outline" }),
+  "node-compliance": Object.freeze({ id: "node-compliance", kind: "compute", deps: Object.freeze(["constraints"]), label: "node-compliance" }),
+  "node-final-draft": Object.freeze({ id: "node-final-draft", kind: "compute", deps: Object.freeze(["node-outline", "node-compliance"]), label: "node-final-draft" })
+});
+const plan = planRecompute({ generation, signals, cache, nodeStates, activeNodeIds }, changedKey, newValues);
+// Returns { generation, dirtyNodes, preservedNodes, abortTargets, steps } with actions: "reuse-sibling" | "cache-hit" | "await-inflight" | "recompute".
+
+// 3. MutationObserver, AbortController NDJSON Consumer &amp; Worker Stream (public/app.js + src/worker.ts)
+const topicObserver = new MutationObserver(() =&gt; { void scheduler.updateSignal("topic", readTopicText()); });
+topicObserver.observe(topicSurface, { characterData: true, childList: true, subtree: true });
+const response = await fetch("/api/stream-step", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ nodeId, inputs: context.inputs, depHash: context.depHash, generation: context.generation, chunkDelayMs }),
+  signal
+});
+const reader = response.body.getReader(); // Decodes NDJSON frames into context.onChunk() -&gt; outEl.textContent
+// src/worker.ts createStepStreamResponse(payload, request.signal):
+// Streams 8 NDJSON chunks via ReadableStream and attaches signal?.addEventListener("abort", onSignalAbort, { once: true })
+// plus ReadableStream.cancel(reason) so superseded HTTP connections clear timers immediately on the edge.</code></pre>
+      </details>
       <details class="blueprint-details" open>
         <summary>Core Plumbing Required Today (Browser + Edge / Protocol Contract)</summary>
         <pre class="code-view blueprint-code" tabindex="0"><code>// public/lib/signal-dag.js &amp; public/app.js — topological planRecompute + AbortController NDJSON
