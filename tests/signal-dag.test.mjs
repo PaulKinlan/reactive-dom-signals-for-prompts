@@ -267,12 +267,36 @@ test("Worker serves GET / with frame-ancestors CSP and streams POST /api/stream-
     },
   };
 
-  // 1. GET / CSP check
+  // 1. GET / and /index.html CSP + Cache-Control + no X-Frame-Options check
   const docRes = await worker.fetch(new Request("https://example.workers.dev/"), mockEnv);
   assert.equal(docRes.status, 200);
   const csp = docRes.headers.get("Content-Security-Policy") ?? "";
-  assert.match(csp, /frame-ancestors 'self' https:\/\/aifoc\.us https:\/\/\*\.aifoc\.us/);
+  assert.match(csp, /frame-ancestors 'self' https:\/\/aifoc\.us https:\/\/\*\.aifoc\.us http:\/\/localhost:\* http:\/\/127\.0\.0\.1:\*/);
   assert.match(csp, /script-src 'self'/);
+  assert.equal(docRes.headers.get("Cache-Control"), "no-cache");
+  assert.equal(docRes.headers.get("X-Frame-Options"), null);
+
+  // 1b. Static assets receive Cache-Control: no-cache and nosniff
+  for (const assetPath of [
+    "/index.html",
+    "/styles.css",
+    "/app.js",
+    "/lib/signal-dag.js",
+    "/lib/syntax-highlight.js",
+  ]) {
+    const assetRes = await worker.fetch(
+      new Request(`https://example.workers.dev${assetPath}`),
+      mockEnv
+    );
+    assert.equal(assetRes.status, 200, `Expected 200 for ${assetPath}`);
+    assert.equal(
+      assetRes.headers.get("Cache-Control"),
+      "no-cache",
+      `Expected Cache-Control: no-cache for ${assetPath}`
+    );
+    assert.equal(assetRes.headers.get("X-Frame-Options"), null);
+    assert.equal(assetRes.headers.get("X-Content-Type-Options"), "nosniff");
+  }
 
   // 2. GET /api/health
   const healthRes = await worker.fetch(

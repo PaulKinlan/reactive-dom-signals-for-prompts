@@ -1,4 +1,5 @@
 import { COMPUTE_ORDER, SignalDagScheduler } from "/lib/signal-dag.js";
+import { highlightElement } from "/lib/syntax-highlight.js";
 
 const topicSurface = /** @type {HTMLDivElement} */ (document.getElementById("topic-surface"));
 const audienceSelect = /** @type {HTMLSelectElement} */ (document.getElementById("audience-select"));
@@ -234,8 +235,8 @@ function renderSnapshot(snapshot) {
   document.getElementById("edge-outline-final")?.setAttribute("data-state", finalState);
   document.getElementById("edge-compliance-final")?.setAttribute("data-state", finalState);
 
-  cacheInspectorJson.textContent = JSON.stringify(snapshot.cacheEntries, null, 2);
-  planInspectorJson.textContent = JSON.stringify(snapshot.lastPlan ?? {}, null, 2);
+  highlightElement(cacheInspectorJson, JSON.stringify(snapshot.cacheEntries, null, 2), "json");
+  highlightElement(planInspectorJson, JSON.stringify(snapshot.lastPlan ?? {}, null, 2), "json");
 }
 
 const scheduler = new SignalDagScheduler({
@@ -419,6 +420,13 @@ btnClearLog.addEventListener("click", () => {
     wireLog.removeChild(wireLog.firstChild);
   }
 });
+
+// Syntax-highlight static setup code blocks via pure DOM APIs (zero innerHTML).
+for (const codeEl of document.querySelectorAll("code[data-lang]")) {
+  if (codeEl instanceof HTMLElement && codeEl !== cacheInspectorJson && codeEl !== planInspectorJson) {
+    highlightElement(codeEl);
+  }
+}
 
 // Initial cold pipeline run on page load.
 renderSnapshot(scheduler.getSnapshot());

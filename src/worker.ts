@@ -269,14 +269,37 @@ async function serveDocument(request: Request, env: Env): Promise<Response> {
   const assetResponse = await env.ASSETS.fetch(new Request(assetUrl, { method: request.method }));
   const headers = buildSecurityHeaders();
   assetResponse.headers.forEach((value, key) => {
-    if (key.toLowerCase() !== "content-security-policy") {
+    const lower = key.toLowerCase();
+    if (lower !== "content-security-policy" && lower !== "x-frame-options") {
       headers.set(key, value);
     }
   });
   headers.set("Content-Type", "text/html; charset=utf-8");
   headers.set("Cache-Control", "no-cache");
 
-  return new Response(assetResponse.body, {
+  return new Response(request.method === "HEAD" ? null : assetResponse.body, {
+    status: assetResponse.status,
+    statusText: assetResponse.statusText,
+    headers,
+  });
+}
+
+async function serveStaticAsset(request: Request, env: Env, pathname: string): Promise<Response> {
+  const assetResponse = await env.ASSETS.fetch(request);
+  const headers = new Headers(assetResponse.headers);
+  headers.delete("X-Frame-Options");
+  headers.set("X-Content-Type-Options", "nosniff");
+  headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
+  headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  if (
+    pathname === "/styles.css" ||
+    pathname === "/app.js" ||
+    pathname.startsWith("/lib/")
+  ) {
+    headers.set("Cache-Control", "no-cache");
+  }
+
+  return new Response(request.method === "HEAD" ? null : assetResponse.body, {
     status: assetResponse.status,
     statusText: assetResponse.statusText,
     headers,
@@ -315,7 +338,7 @@ export default {
         return await serveDocument(request, env);
       }
 
-      return await env.ASSETS.fetch(request);
+      return await serveStaticAsset(request, env, url.pathname);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.error(JSON.stringify({ event: "worker_error", path: url.pathname, error: message }));
