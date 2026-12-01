@@ -1,0 +1,389 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Reactive DOM Signals for Prompt Pipelines</title>
+  <meta name="description" content="Signal-driven DAG dependency scheduling binding DOM MutationObserver events to memoized edge ReadableStream requests and AbortController cancellation.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <nav class="breadcrumbs" aria-label="Motivating essays">
+        <a href="https://aifoc.us/projects/">aifoc.us / projects</a>
+        <span aria-hidden="true">/</span>
+        <a href="https://aifoc.us/latency/">aifoc.us / latency</a>
+      </nav>
+      <nav class="spec-links" aria-label="Primary specifications and repository">
+        <a href="https://github.com/PaulKinlan/reactive-dom-signals-for-prompts">GitHub</a>
+        <a href="https://developer.mozilla.org/en-US/docs/Web/API/AbortController">AbortController</a>
+        <a href="https://developer.mozilla.org/en-US/docs/Web/API/MutationObserver">MutationObserver</a>
+        <a href="https://developer.mozilla.org/en-US/docs/Web/API/ReadableStream">ReadableStream</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page">
+    <section class="hero" aria-labelledby="page-title">
+      <p class="eyebrow">Web Platform + Edge Systems Prototype</p>
+      <h1 id="page-title">Reactive DOM Signals for Prompt Pipelines</h1>
+      <p class="subtitle">
+        Signal-driven DAG dependency scheduling binds DOM <code>MutationObserver</code> events to a
+        <code>structuredClone</code> memoization cache, edge <code>ReadableStream</code> execution,
+        and immediate <code>AbortController</code> cancellation for superseded streams.
+      </p>
+
+      <div class="concept-grid" aria-label="Architecture summary">
+        <article class="concept-card">
+          <h2>1. The Problem</h2>
+          <p>
+            Multi-step prompt chains often re-execute every downstream node on minor input edits and leave
+            superseded HTTP streams open, wasting edge compute and causing out-of-order DOM updates.
+          </p>
+        </article>
+        <article class="concept-card">
+          <h2>2. The Goal</h2>
+          <p>
+            Propagate invalidations only along affected DAG branches, serve untouched sibling subgraphs from
+            memoized state, and abort obsolete in-flight <code>ReadableStream</code> connections immediately.
+          </p>
+        </article>
+        <article class="concept-card">
+          <h2>3. How It Works</h2>
+          <p>
+            <code>MutationObserver</code> and form controls update source signals (<code>topic</code>,
+            <code>audience</code>, <code>constraints</code>). <code>SignalDagScheduler</code> compares
+            dependency hashes, calls <code>AbortController.abort("superseded")</code> on dirty active nodes,
+            and streams updates from <code>POST /api/stream-step</code>.
+          </p>
+        </article>
+      </div>
+    </section>
+
+    <section class="panel try-panel" aria-labelledby="try-heading">
+      <div class="panel-header">
+        <div>
+          <h2 id="try-heading">3 Things To Try</h2>
+          <p class="panel-sub">Execute concrete signal schedules to inspect mid-stream aborts, sibling cache hits, and live DOM observation.</p>
+        </div>
+        <div class="toolbar-actions">
+          <button type="button" id="btn-abort-all" class="btn btn-secondary">Abort In-Flight</button>
+          <button type="button" id="btn-cold-reset" class="btn btn-secondary">Clear Cache &amp; Cold Run</button>
+        </div>
+      </div>
+
+      <div class="try-grid">
+        <div class="try-item">
+          <button type="button" id="btn-try-burst" class="btn btn-primary">
+            1. Simulate Rapid Multi-Edit Burst
+          </button>
+          <p>
+            Dispatches 3 topic updates 180ms apart via <code>#topic-surface</code>. Proves automatic
+            <code>AbortController</code> cancellation (<code>abortedCount &gt;= 2</code>) while keeping
+            <code>node-compliance</code> cached.
+          </p>
+        </div>
+        <div class="try-item">
+          <button type="button" id="btn-try-audience" class="btn btn-primary">
+            2. Mutate Audience Only
+          </button>
+          <p>
+            Cycles the <code>audience</code> signal. Recomputes <code>node-outline</code> and
+            <code>node-final-draft</code> while leaving <code>node-compliance</code> untouched
+            (<code>cacheHits++</code>).
+          </p>
+        </div>
+        <div class="try-item">
+          <button type="button" id="btn-try-dom-edit" class="btn btn-primary">
+            3. Edit Editable Topic DOM Node Directly
+          </button>
+          <p>
+            Mutates the <code>contenteditable</code> DOM node and places the caret inside so
+            <code>MutationObserver</code> drives incremental streaming without full pipeline resets.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <section class="metrics-strip" aria-label="Scheduler Telemetry" aria-live="polite">
+      <div class="metric-card">
+        <span class="metric-label">In-Flight Streams Aborted</span>
+        <output id="metric-aborted" class="metric-value">0</output>
+      </div>
+      <div class="metric-card">
+        <span class="metric-label">Cached Sibling Hits</span>
+        <output id="metric-cache-hits" class="metric-value">0</output>
+      </div>
+      <div class="metric-card">
+        <span class="metric-label">Total Edge Requests</span>
+        <output id="metric-edge-requests" class="metric-value">0</output>
+      </div>
+      <div class="metric-card">
+        <span class="metric-label">Cache Entries / Wave</span>
+        <output id="metric-cache-wave" class="metric-value">0 / #0</output>
+      </div>
+    </section>
+
+    <section class="workbench-grid" aria-label="Signals and DAG topology">
+      <div class="panel signals-panel">
+        <div class="panel-header">
+          <div>
+            <h2>Source Signals</h2>
+            <p class="panel-sub">Edit any signal below to trigger topological DAG invalidation.</p>
+          </div>
+          <span id="mutation-badge" class="badge badge-neutral">MutationObserver: watching</span>
+        </div>
+
+        <div class="control-stack">
+          <div class="field">
+            <div class="field-row">
+              <label id="topic-label" for="topic-surface"><code>topic</code> (contenteditable + MutationObserver)</label>
+              <span class="field-hint">Feeds <code>node-outline</code></span>
+            </div>
+            <div
+              id="topic-surface"
+              class="topic-surface"
+              contenteditable="true"
+              role="textbox"
+              aria-multiline="false"
+              aria-labelledby="topic-label"
+              spellcheck="false"
+            >Incremental DOM invalidation for streaming prompt pipelines</div>
+          </div>
+
+          <div class="field-pair">
+            <div class="field">
+              <div class="field-row">
+                <label for="audience-select"><code>audience</code></label>
+                <span class="field-hint">Feeds <code>node-outline</code></span>
+              </div>
+              <select id="audience-select">
+                <option value="browser-engineers" selected>browser-engineers</option>
+                <option value="edge-architects">edge-architects</option>
+                <option value="security-reviewers">security-reviewers</option>
+                <option value="standards-editors">standards-editors</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <div class="field-row">
+                <label for="constraints-select"><code>constraints</code></label>
+                <span class="field-hint">Feeds <code>node-compliance</code> only</span>
+              </div>
+              <select id="constraints-select">
+                <option value="strict-csp-zero-innerhtml" selected>strict-csp-zero-innerhtml</option>
+                <option value="edge-latency-budget-150ms">edge-latency-budget-150ms</option>
+                <option value="deterministic-replay-only">deterministic-replay-only</option>
+                <option value="wcag-aa-no-motion">wcag-aa-no-motion</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="field">
+            <div class="field-row">
+              <label for="chunk-delay-select">Edge chunk delay (<code>POST /api/stream-step</code>)</label>
+              <span class="field-hint">8 chunks per node</span>
+            </div>
+            <select id="chunk-delay-select">
+              <option value="90" selected>90 ms / chunk (~720 ms total)</option>
+              <option value="140">140 ms / chunk (~1120 ms total)</option>
+              <option value="40">40 ms / chunk (~320 ms total)</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <figure class="panel dag-panel">
+        <div class="panel-header">
+          <div>
+            <h2>Live DAG Topology</h2>
+            <p class="panel-sub"><code>node-compliance</code> remains isolated from <code>topic</code> and <code>audience</code> edits.</p>
+          </div>
+        </div>
+
+        <svg
+          class="dag-svg"
+          viewBox="0 0 860 310"
+          role="img"
+          aria-labelledby="dag-svg-title dag-svg-desc"
+        >
+          <title id="dag-svg-title">Reactive Prompt Pipeline Directed Acyclic Graph</title>
+          <desc id="dag-svg-desc">
+            Three source signals (topic, audience, constraints) connect to Stage 1 compute nodes
+            (node-outline and node-compliance), which join into Stage 2 node-final-draft.
+          </desc>
+          <defs>
+            <marker id="dag-arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="currentColor" />
+            </marker>
+          </defs>
+
+          <!-- Directed Edges -->
+          <path id="edge-topic-outline" class="dag-edge" data-state="idle" d="M 216 58 C 266 58, 266 86, 316 86" marker-end="url(#dag-arrow)" />
+          <path id="edge-audience-outline" class="dag-edge" data-state="idle" d="M 216 154 C 266 154, 266 116, 316 116" marker-end="url(#dag-arrow)" />
+          <path id="edge-constraints-compliance" class="dag-edge" data-state="idle" d="M 216 250 C 266 250, 266 232, 316 232" marker-end="url(#dag-arrow)" />
+          <path id="edge-outline-final" class="dag-edge" data-state="idle" d="M 536 98 C 580 98, 580 150, 624 150" marker-end="url(#dag-arrow)" />
+          <path id="edge-compliance-final" class="dag-edge" data-state="idle" d="M 536 232 C 580 232, 580 182, 624 182" marker-end="url(#dag-arrow)" />
+
+          <!-- Source Signals -->
+          <g id="svg-node-topic" class="dag-node dag-signal" data-state="completed" transform="translate(20, 22)">
+            <rect width="196" height="72" rx="6" />
+            <text x="14" y="24" class="svg-node-title">topic</text>
+            <text x="14" y="42" class="svg-node-meta">Signal · MutationObserver</text>
+            <text id="svg-val-topic" x="14" y="59" class="svg-node-val">Incremental DOM invalid...</text>
+          </g>
+
+          <g id="svg-node-audience" class="dag-node dag-signal" data-state="completed" transform="translate(20, 118)">
+            <rect width="196" height="72" rx="6" />
+            <text x="14" y="24" class="svg-node-title">audience</text>
+            <text x="14" y="42" class="svg-node-meta">Signal · select</text>
+            <text id="svg-val-audience" x="14" y="59" class="svg-node-val">browser-engineers</text>
+          </g>
+
+          <g id="svg-node-constraints" class="dag-node dag-signal" data-state="completed" transform="translate(20, 214)">
+            <rect width="196" height="72" rx="6" />
+            <text x="14" y="24" class="svg-node-title">constraints</text>
+            <text x="14" y="42" class="svg-node-meta">Signal · select</text>
+            <text id="svg-val-constraints" x="14" y="59" class="svg-node-val">strict-csp-zero-innerhtml</text>
+          </g>
+
+          <!-- Derived Compute Nodes -->
+          <g id="svg-node-node-outline" class="dag-node" data-state="idle" transform="translate(316, 48)">
+            <rect width="220" height="98" rx="6" />
+            <text x="14" y="25" class="svg-node-title">node-outline</text>
+            <text x="14" y="44" class="svg-node-meta">deps: [topic, audience]</text>
+            <text id="svg-status-node-outline" x="14" y="67" class="svg-node-status">status: idle (0/8)</text>
+            <text id="svg-hash-node-outline" x="14" y="85" class="svg-node-hash">hash: #--------</text>
+          </g>
+
+          <g id="svg-node-node-compliance" class="dag-node" data-state="idle" transform="translate(316, 182)">
+            <rect width="220" height="98" rx="6" />
+            <text x="14" y="25" class="svg-node-title">node-compliance</text>
+            <text x="14" y="44" class="svg-node-meta">deps: [constraints]</text>
+            <text id="svg-status-node-compliance" x="14" y="67" class="svg-node-status">status: idle (0/8)</text>
+            <text id="svg-hash-node-compliance" x="14" y="85" class="svg-node-hash">hash: #--------</text>
+          </g>
+
+          <g id="svg-node-node-final-draft" class="dag-node" data-state="idle" transform="translate(624, 114)">
+            <rect width="216" height="104" rx="6" />
+            <text x="14" y="25" class="svg-node-title">node-final-draft</text>
+            <text x="14" y="44" class="svg-node-meta">deps: [outline, compliance]</text>
+            <text id="svg-status-node-final-draft" x="14" y="69" class="svg-node-status">status: idle (0/8)</text>
+            <text id="svg-hash-node-final-draft" x="14" y="88" class="svg-node-hash">hash: #--------</text>
+          </g>
+        </svg>
+
+        <figcaption class="dag-legend">
+          <span class="legend-chip" data-state="idle">idle</span>
+          <span class="legend-chip" data-state="streaming">streaming</span>
+          <span class="legend-chip" data-state="cached">cached</span>
+          <span class="legend-chip" data-state="aborted">aborted</span>
+          <span class="legend-chip" data-state="completed">completed</span>
+        </figcaption>
+      </figure>
+    </section>
+
+    <section class="nodes-section" aria-labelledby="outputs-heading">
+      <div class="section-heading">
+        <h2 id="outputs-heading">Derived Compute Node Outputs</h2>
+        <p class="panel-sub">Incremental NDJSON chunks rendered via <code>textContent</code> (zero <code>innerHTML</code>).</p>
+      </div>
+
+      <div class="nodes-grid">
+        <article class="node-card" id="card-node-outline" data-state="idle">
+          <header class="node-card-head">
+            <div>
+              <h3><code>node-outline</code></h3>
+              <p class="node-deps">Depends on: <code>topic</code>, <code>audience</code></p>
+            </div>
+            <span id="pill-node-outline" class="status-pill" data-state="idle">idle</span>
+          </header>
+          <div class="node-meta-bar">
+            <span id="meta-node-outline">0/8 chunks · 0 ms</span>
+            <code id="hash-node-outline">#--------</code>
+          </div>
+          <pre tabindex="0" class="node-output"><code id="out-node-outline">Waiting for initial wave...</code></pre>
+        </article>
+
+        <article class="node-card" id="card-node-compliance" data-state="idle">
+          <header class="node-card-head">
+            <div>
+              <h3><code>node-compliance</code></h3>
+              <p class="node-deps">Depends on: <code>constraints</code> only</p>
+            </div>
+            <span id="pill-node-compliance" class="status-pill" data-state="idle">idle</span>
+          </header>
+          <div class="node-meta-bar">
+            <span id="meta-node-compliance">0/8 chunks · 0 ms</span>
+            <code id="hash-node-compliance">#--------</code>
+          </div>
+          <pre tabindex="0" class="node-output"><code id="out-node-compliance">Waiting for initial wave...</code></pre>
+        </article>
+
+        <article class="node-card" id="card-node-final-draft" data-state="idle">
+          <header class="node-card-head">
+            <div>
+              <h3><code>node-final-draft</code></h3>
+              <p class="node-deps">Depends on: <code>node-outline</code>, <code>node-compliance</code></p>
+            </div>
+            <span id="pill-node-final-draft" class="status-pill" data-state="idle">idle</span>
+          </header>
+          <div class="node-meta-bar">
+            <span id="meta-node-final-draft">0/8 chunks · 0 ms</span>
+            <code id="hash-node-final-draft">#--------</code>
+          </div>
+          <pre tabindex="0" class="node-output"><code id="out-node-final-draft">Waiting for initial wave...</code></pre>
+        </article>
+      </div>
+    </section>
+
+    <section class="inspector-section" aria-labelledby="inspector-heading">
+      <div class="section-heading">
+        <h2 id="inspector-heading">Code, Cache &amp; HTTP Wire Inspector</h2>
+        <p class="panel-sub">Exclusive <code>&lt;details name="wire"&gt;</code> disclosures tracing abort signals, memoized entries, and compute plans.</p>
+      </div>
+
+      <div class="accordion-group">
+        <details class="wire-disclosure" name="wire" open>
+          <summary>Execution Timeline &amp; HTTP Wire Inspector</summary>
+          <div class="inspector-panel">
+            <div class="wire-banner">
+              <span id="wire-endpoint">POST /api/stream-step · application/x-ndjson · request.signal active</span>
+              <button type="button" id="btn-clear-log" class="btn-ghost-dark">Clear Timeline</button>
+            </div>
+            <ol id="wire-log" class="wire-log" tabindex="0" aria-live="polite"></ol>
+          </div>
+        </details>
+
+        <details class="wire-disclosure" name="wire">
+          <summary>Memoization Cache Snapshot (<code>structuredClone</code>)</summary>
+          <div class="inspector-panel">
+            <pre tabindex="0" class="code-view"><code id="cache-inspector-json">{}</code></pre>
+          </div>
+        </details>
+
+        <details class="wire-disclosure" name="wire">
+          <summary>Latest <code>planRecompute()</code> Output</summary>
+          <div class="inspector-panel">
+            <pre tabindex="0" class="code-view"><code id="plan-inspector-json">{}</code></pre>
+          </div>
+        </details>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <p>
+      Prototype built for <a href="https://aifoc.us/projects/">aifoc.us/projects</a> and
+      <a href="https://aifoc.us/latency/">aifoc.us/latency</a> · Deployed on Cloudflare Workers ·
+      <a href="https://github.com/PaulKinlan/reactive-dom-signals-for-prompts">Source on GitHub</a>
+    </p>
+  </footer>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
