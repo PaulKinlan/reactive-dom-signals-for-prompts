@@ -123,4 +123,46 @@ describe("CSP-safe syntax highlighter and DOM hygiene", () => {
     assert.equal(inlineHandlerRe.test(htmlSrc), false, "Inline on*= handler detected in public/index.html");
     assert.equal(/\bsrcdoc\s*=/i.test(htmlSrc), false, "srcdoc attribute detected in public/index.html");
   });
+
+  it("enforces responsive @container diagram, valid accessibility, dark mode, embed bridge, and safe links", () => {
+    const htmlSrc = fs.readFileSync(path.join(root, "public/index.html"), "utf8");
+    const cssSrc = fs.readFileSync(path.join(root, "public/styles.css"), "utf8");
+    const appSrc = fs.readFileSync(path.join(root, "public/app.js"), "utf8");
+
+    // Zero <text> inside any <svg>
+    const svgBlocks = htmlSrc.match(/<svg[\s\S]*?<\/svg>/gi) ?? [];
+    for (const svg of svgBlocks) {
+      assert.equal(/<text\b/i.test(svg), false, "Found <text> inside <svg> in public/index.html");
+    }
+
+    // No invalid <label for="topic-surface"> targeting a contenteditable div
+    assert.equal(/<label[^>]*\bfor=["']topic-surface["']/i.test(htmlSrc), false);
+
+    // No stale "5-node" copy
+    assert.equal(/5-node|five-node/i.test(htmlSrc), false);
+
+    // Consolidation banner links to reactive-prompt-cells
+    assert.match(htmlSrc, /reactive-prompt-cells\.kinlan-test\.workers\.dev/);
+
+    // Every target="_blank" link has rel="noopener noreferrer"
+    const blankLinks = htmlSrc.match(/<a\b[^>]*\btarget=["']_blank["'][^>]*>/gi) ?? [];
+    assert.ok(blankLinks.length > 0);
+    for (const tag of blankLinks) {
+      assert.match(tag, /\brel=["']noopener noreferrer["']/i, `Missing rel="noopener noreferrer" on ${tag}`);
+    }
+
+    // CSS has @container arch-diagram, embed mode, and dark mode tokens
+    assert.match(cssSrc, /container:\s*arch-diagram\s*\/\s*inline-size/);
+    assert.match(cssSrc, /@container\s+arch-diagram/);
+    assert.match(cssSrc, /:root\[data-embed="1"\]/);
+    assert.match(cssSrc, /color-scheme:\s*light dark/);
+    assert.match(cssSrc, /light-dark\(/);
+    assert.match(cssSrc, /@media\s*\(prefers-color-scheme:\s*dark\)/);
+    assert.match(cssSrc, /#1c1a17/i);
+
+    // app.js implements embed mode + ResizeObserver height postMessage bridge
+    assert.match(appSrc, /dataset\.embed\s*=\s*"1"/);
+    assert.match(appSrc, /aifocus:lab-height/);
+    assert.match(appSrc, /ResizeObserver/);
+  });
 });

@@ -1,28 +1,100 @@
-import { COMPUTE_ORDER, SignalDagScheduler } from "/lib/signal-dag.js";
-import { highlightElement } from "/lib/syntax-highlight.js";
+import {
+  COMPUTE_ORDER,
+  DEFAULT_INVERTED_RACE_REVISIONS,
+  SignalDagScheduler,
+  createFetchStepExecutor,
+  runAbortStorm,
+  runNaiveVsControlledComparison,
+} from "./lib/signal-dag.js";
+import { highlightElement } from "./lib/syntax-highlight.js";
 
-const topicSurface = /** @type {HTMLDivElement} */ (document.getElementById("topic-surface"));
-const audienceSelect = /** @type {HTMLSelectElement} */ (document.getElementById("audience-select"));
-const constraintsSelect = /** @type {HTMLSelectElement} */ (document.getElementById("constraints-select"));
-const chunkDelaySelect = /** @type {HTMLSelectElement} */ (document.getElementById("chunk-delay-select"));
-const mutationBadge = /** @type {HTMLSpanElement} */ (document.getElementById("mutation-badge"));
+/**
+ * Enables compact ?embed=1 mode and posts rAF-throttled document heights to the host frame.
+ */
+function initEmbedBridge() {
+  let isFramed = false;
+  try {
+    isFramed = window.self !== window.top;
+  } catch {
+    isFramed = true;
+  }
+  const isEmbedded =
+    new URLSearchParams(window.location.search).get("embed") === "1" || isFramed;
+  if (!isEmbedded) return;
 
-const metricAborted = /** @type {HTMLOutputElement} */ (document.getElementById("metric-aborted"));
-const metricCacheHits = /** @type {HTMLOutputElement} */ (document.getElementById("metric-cache-hits"));
-const metricEdgeRequests = /** @type {HTMLOutputElement} */ (document.getElementById("metric-edge-requests"));
-const metricCacheWave = /** @type {HTMLOutputElement} */ (document.getElementById("metric-cache-wave"));
+  document.documentElement.dataset.embed = "1";
 
-const wireLog = /** @type {HTMLOListElement} */ (document.getElementById("wire-log"));
-const wireEndpoint = /** @type {HTMLSpanElement} */ (document.getElementById("wire-endpoint"));
+  let rafId = 0;
+  let lastHeight = 0;
+  const emitHeight = () => {
+    rafId = 0;
+    const height = Math.ceil(document.documentElement.scrollHeight);
+    if (height > 0 && height !== lastHeight) {
+      lastHeight = height;
+      window.parent.postMessage({ type: "aifocus:lab-height", height }, "*");
+    }
+  };
+  const scheduleHeightPost = () => {
+    if (rafId !== 0) return;
+    rafId = window.requestAnimationFrame(emitHeight);
+  };
+
+  if (typeof ResizeObserver === "function") {
+    const observer = new ResizeObserver(scheduleHeightPost);
+    observer.observe(document.documentElement);
+    if (document.body) {
+      observer.observe(document.body);
+    }
+  }
+  window.addEventListener("load", scheduleHeightPost, { once: true });
+  scheduleHeightPost();
+}
+
+initEmbedBridge();
+
+const topicSurface = /** @type {HTMLDivElement} */ (/** @type {unknown} */ (document.getElementById("topic-surface")));
+const audienceSelect = /** @type {HTMLSelectElement} */ (/** @type {unknown} */ (document.getElementById("audience-select")));
+const constraintsSelect = /** @type {HTMLSelectElement} */ (/** @type {unknown} */ (document.getElementById("constraints-select")));
+const chunkDelaySelect = /** @type {HTMLSelectElement} */ (/** @type {unknown} */ (document.getElementById("chunk-delay-select")));
+const mutationBadge = /** @type {HTMLSpanElement} */ (/** @type {unknown} */ (document.getElementById("mutation-badge")));
+const embedStatusPill = /** @type {HTMLSpanElement | null} */ (/** @type {unknown} */ (document.getElementById("embed-status-pill")));
+
+const metricAborted = /** @type {HTMLOutputElement} */ (/** @type {unknown} */ (document.getElementById("metric-aborted")));
+const metricCacheHits = /** @type {HTMLOutputElement} */ (/** @type {unknown} */ (document.getElementById("metric-cache-hits")));
+const metricEdgeRequests = /** @type {HTMLOutputElement} */ (/** @type {unknown} */ (document.getElementById("metric-edge-requests")));
+const metricCacheWave = /** @type {HTMLOutputElement} */ (/** @type {unknown} */ (document.getElementById("metric-cache-wave")));
+
+const wireLog = /** @type {HTMLOListElement} */ (/** @type {unknown} */ (document.getElementById("wire-log")));
+const wireEndpoint = /** @type {HTMLSpanElement} */ (/** @type {unknown} */ (document.getElementById("wire-endpoint")));
 const cacheInspectorJson = /** @type {HTMLElement} */ (document.getElementById("cache-inspector-json"));
 const planInspectorJson = /** @type {HTMLElement} */ (document.getElementById("plan-inspector-json"));
 
-const btnTryBurst = /** @type {HTMLButtonElement} */ (document.getElementById("btn-try-burst"));
-const btnTryAudience = /** @type {HTMLButtonElement} */ (document.getElementById("btn-try-audience"));
-const btnTryDomEdit = /** @type {HTMLButtonElement} */ (document.getElementById("btn-try-dom-edit"));
-const btnColdReset = /** @type {HTMLButtonElement} */ (document.getElementById("btn-cold-reset"));
-const btnAbortAll = /** @type {HTMLButtonElement} */ (document.getElementById("btn-abort-all"));
-const btnClearLog = /** @type {HTMLButtonElement} */ (document.getElementById("btn-clear-log"));
+const btnRunRace = /** @type {HTMLButtonElement} */ (/** @type {unknown} */ (document.getElementById("btn-run-race")));
+const btnRunStorm = /** @type {HTMLButtonElement} */ (/** @type {unknown} */ (document.getElementById("btn-run-storm")));
+const comparatorSummary = /** @type {HTMLDivElement} */ (/** @type {unknown} */ (document.getElementById("comparator-summary")));
+const naiveCard = /** @type {HTMLElement} */ (document.getElementById("comparator-card-naive"));
+const controlledCard = /** @type {HTMLElement} */ (document.getElementById("comparator-card-controlled"));
+const naiveStatusPill = /** @type {HTMLSpanElement} */ (/** @type {unknown} */ (document.getElementById("naive-status-pill")));
+const controlledStatusPill = /** @type {HTMLSpanElement} */ (/** @type {unknown} */ (document.getElementById("controlled-status-pill")));
+const naiveStartedEl = /** @type {HTMLOutputElement} */ (/** @type {unknown} */ (document.getElementById("naive-started")));
+const naiveAbortsEl = /** @type {HTMLOutputElement} */ (/** @type {unknown} */ (document.getElementById("naive-aborts")));
+const naiveStaleEl = /** @type {HTMLOutputElement} */ (/** @type {unknown} */ (document.getElementById("naive-stale")));
+const naiveRevEl = /** @type {HTMLOutputElement} */ (/** @type {unknown} */ (document.getElementById("naive-rev")));
+const naiveWritesEl = /** @type {HTMLDivElement} */ (/** @type {unknown} */ (document.getElementById("naive-writes")));
+const naiveOutputEl = /** @type {HTMLElement} */ (document.getElementById("naive-output"));
+const controlledStartedEl = /** @type {HTMLOutputElement} */ (/** @type {unknown} */ (document.getElementById("controlled-started")));
+const controlledAbortsEl = /** @type {HTMLOutputElement} */ (/** @type {unknown} */ (document.getElementById("controlled-aborts")));
+const controlledAvoidedEl = /** @type {HTMLOutputElement} */ (/** @type {unknown} */ (document.getElementById("controlled-avoided")));
+const controlledRevEl = /** @type {HTMLOutputElement} */ (/** @type {unknown} */ (document.getElementById("controlled-rev")));
+const controlledWritesEl = /** @type {HTMLDivElement} */ (/** @type {unknown} */ (document.getElementById("controlled-writes")));
+const controlledOutputEl = /** @type {HTMLElement} */ (document.getElementById("controlled-output"));
+
+const btnTryBurst = /** @type {HTMLButtonElement} */ (/** @type {unknown} */ (document.getElementById("btn-try-burst")));
+const btnTryAudience = /** @type {HTMLButtonElement} */ (/** @type {unknown} */ (document.getElementById("btn-try-audience")));
+const btnTryDomEdit = /** @type {HTMLButtonElement} */ (/** @type {unknown} */ (document.getElementById("btn-try-dom-edit")));
+const btnColdReset = /** @type {HTMLButtonElement} */ (/** @type {unknown} */ (document.getElementById("btn-cold-reset")));
+const btnAbortAll = /** @type {HTMLButtonElement} */ (/** @type {unknown} */ (document.getElementById("btn-abort-all")));
+const btnClearLog = /** @type {HTMLButtonElement} */ (/** @type {unknown} */ (document.getElementById("btn-clear-log")));
 
 const BURST_TOPICS = [
   "Zero-copy ReadableStream abort propagation at the edge [rev 1]",
@@ -39,22 +111,22 @@ const DIRECT_DOM_SAMPLES = [
 let domSampleCursor = 0;
 let burstSeq = 0;
 
+/** @returns {string} */
 function readTopicText() {
   const raw = (topicSurface.textContent ?? "").replace(/\u00a0/g, " ").replace(/[\r\n]+/g, " ").trim();
   return raw || "(empty topic)";
 }
 
-function truncate(value, maxLen = 28) {
-  if (value.length <= maxLen) return value;
-  return `${value.slice(0, maxLen - 3)}...`;
-}
-
+/**
+ * @param {string} iso
+ * @returns {string}
+ */
 function formatTime(iso) {
   return iso.slice(11, 23);
 }
 
 /**
- * Appends a structured row to the dark Execution Timeline using DOM APIs only (zero innerHTML).
+ * Appends a structured row to the dark Execution Timeline using DOM APIs only.
  * @param {string} kind
  * @param {string} label
  * @param {number} generation
@@ -82,125 +154,89 @@ function appendWireLog(kind, label, generation, message, iso = new Date().toISOS
   msgSpan.className = "wire-msg";
   msgSpan.textContent = message;
 
-  item.append(timeSpan, waveSpan, tagSpan, msgSpan);
-  wireLog.prepend(item);
+  item.appendChild(timeSpan);
+  item.appendChild(waveSpan);
+  item.appendChild(tagSpan);
+  item.appendChild(msgSpan);
+  wireLog.insertBefore(item, wireLog.firstChild);
 
-  while (wireLog.children.length > 80) {
+  while (wireLog.children.length > 80 && wireLog.lastElementChild) {
     wireLog.removeChild(wireLog.lastElementChild);
   }
 }
 
+const edgeStreamExecutor = createFetchStepExecutor({
+  getChunkDelayMs: () => Number(chunkDelaySelect.value) || 90,
+  onRequest({ nodeId, depHash, generation, chunkDelayMs }) {
+    appendWireLog(
+      "stream",
+      "HTTP POST",
+      generation,
+      `/api/stream-step -> ${nodeId} (#${depHash.slice(0, 8)}, delay=${chunkDelayMs}ms)`
+    );
+  },
+  onResponse(response, { nodeId }) {
+    wireEndpoint.textContent = `POST /api/stream-step · ${response.status} · ${response.headers.get("content-type") ?? "ndjson"} · node=${nodeId}`;
+  },
+});
+
+const comparatorExecutor = createFetchStepExecutor({
+  onResponse(response, { nodeId, chunkDelayMs }) {
+    wireEndpoint.textContent = `POST /api/stream-step · ${response.status} · comparator=${nodeId} (${chunkDelayMs}ms/chunk)`;
+  },
+});
+
 /**
- * Custom Edge executor reading NDJSON ReadableStream frames from /api/stream-step.
- * @param {"node-outline" | "node-compliance" | "node-final-draft"} nodeId
- * @param {{ nodeId: string, inputs: Record<string, string>, depHash: string, generation: number, onChunk: Function }} context
- * @param {AbortSignal} signal
+ * Derives aggregate connector status for Stage 1 nodes.
+ * @param {import("./lib/signal-dag.d.ts").NodeStatus} a
+ * @param {import("./lib/signal-dag.d.ts").NodeStatus} b
+ * @returns {import("./lib/signal-dag.d.ts").NodeStatus}
  */
-async function edgeStreamExecutor(nodeId, context, signal) {
-  const chunkDelayMs = Number(chunkDelaySelect.value) || 90;
-  const startedAt = performance.now();
-
-  appendWireLog(
-    "stream",
-    "HTTP POST",
-    context.generation,
-    `/api/stream-step -> ${nodeId} (#${context.depHash.slice(0, 8)}, delay=${chunkDelayMs}ms)`
-  );
-
-  const response = await fetch("/api/stream-step", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      nodeId,
-      inputs: context.inputs,
-      depHash: context.depHash,
-      generation: context.generation,
-      chunkDelayMs,
-    }),
-    signal,
-  });
-
-  wireEndpoint.textContent = `POST /api/stream-step · ${response.status} · ${response.headers.get("content-type") ?? "ndjson"} · node=${nodeId}`;
-
-  if (!response.ok || !response.body) {
-    throw new Error(`HTTP ${response.status} from /api/stream-step`);
-  }
-
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let fullText = "";
-  let chunkCount = 0;
-
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      let newlineIdx = buffer.indexOf("\n");
-      while (newlineIdx !== -1) {
-        const line = buffer.slice(0, newlineIdx).trim();
-        buffer = buffer.slice(newlineIdx + 1);
-        if (line) {
-          const frame = JSON.parse(line);
-          const delta = String(frame.delta ?? "");
-          fullText += delta;
-          chunkCount += 1;
-          context.onChunk(delta, {
-            seq: Number(frame.seq ?? chunkCount),
-            total: Number(frame.total ?? 8),
-            elapsedMs: Math.round(performance.now() - startedAt),
-          });
-        }
-        newlineIdx = buffer.indexOf("\n");
-      }
-    }
-    const tail = buffer.trim();
-    if (tail) {
-      const frame = JSON.parse(tail);
-      const delta = String(frame.delta ?? "");
-      fullText += delta;
-      chunkCount += 1;
-      context.onChunk(delta, {
-        seq: Number(frame.seq ?? chunkCount),
-        total: Number(frame.total ?? 8),
-        elapsedMs: Math.round(performance.now() - startedAt),
-      });
-    }
-  } finally {
-    reader.releaseLock();
-  }
-
-  return { text: fullText, chunkCount };
+function combineStageStatus(a, b) {
+  if (a === "streaming" || b === "streaming") return "streaming";
+  if (a === "error" || b === "error") return "error";
+  if (a === "aborted" || b === "aborted") return "aborted";
+  if (a === "cached" || b === "cached") return "cached";
+  if (a === "completed" && b === "completed") return "completed";
+  return "idle";
 }
 
+/**
+ * @param {import("./lib/signal-dag.d.ts").SchedulerSnapshot} snapshot
+ */
 function renderSnapshot(snapshot) {
   metricAborted.textContent = String(snapshot.metrics.abortedCount);
   metricCacheHits.textContent = String(snapshot.metrics.cacheHits);
   metricEdgeRequests.textContent = String(snapshot.metrics.edgeRequests);
   metricCacheWave.textContent = `${snapshot.metrics.cacheSize} / #${snapshot.metrics.generation}`;
 
-  const svgTopic = document.getElementById("svg-val-topic");
-  const svgAudience = document.getElementById("svg-val-audience");
-  const svgConstraints = document.getElementById("svg-val-constraints");
-  if (svgTopic) svgTopic.textContent = truncate(snapshot.signals.topic, 26);
-  if (svgAudience) svgAudience.textContent = truncate(snapshot.signals.audience, 26);
-  if (svgConstraints) svgConstraints.textContent = truncate(snapshot.signals.constraints, 26);
+  const dagValTopic = document.getElementById("dag-val-topic");
+  const dagValAudience = document.getElementById("dag-val-audience");
+  const dagValConstraints = document.getElementById("dag-val-constraints");
+  if (dagValTopic) dagValTopic.textContent = snapshot.signals.topic;
+  if (dagValAudience) dagValAudience.textContent = snapshot.signals.audience;
+  if (dagValConstraints) dagValConstraints.textContent = snapshot.signals.constraints;
 
   for (const nodeId of COMPUTE_ORDER) {
     const state = snapshot.nodeStates[nodeId];
-    const svgGroup = document.getElementById(`svg-node-${nodeId}`);
-    const svgStatus = document.getElementById(`svg-status-${nodeId}`);
-    const svgHash = document.getElementById(`svg-hash-${nodeId}`);
+    const dagNode = document.getElementById(`dag-node-${nodeId}`);
+    const dagBadge = document.getElementById(`dag-badge-${nodeId}`);
+    const dagStatus = document.getElementById(`dag-status-${nodeId}`);
     const card = document.getElementById(`card-${nodeId}`);
     const pill = document.getElementById(`pill-${nodeId}`);
     const meta = document.getElementById(`meta-${nodeId}`);
     const hashEl = document.getElementById(`hash-${nodeId}`);
     const outEl = document.getElementById(`out-${nodeId}`);
+    const hashShort = state.depHash ? state.depHash.slice(0, 8) : "--------";
 
-    if (svgGroup) svgGroup.setAttribute("data-state", state.status);
-    if (svgStatus) svgStatus.textContent = `status: ${state.status} (${state.chunkCount}/${state.totalChunks})`;
-    if (svgHash) svgHash.textContent = `hash: #${state.depHash ? state.depHash.slice(0, 8) : "--------"}`;
+    if (dagNode) dagNode.setAttribute("data-state", state.status);
+    if (dagBadge) {
+      dagBadge.setAttribute("data-state", state.status);
+      dagBadge.textContent = state.status;
+    }
+    if (dagStatus) {
+      dagStatus.textContent = `${state.chunkCount}/${state.totalChunks} chunks · #${hashShort}`;
+    }
     if (card) card.setAttribute("data-state", state.status);
     if (pill) {
       pill.setAttribute("data-state", state.status);
@@ -210,7 +246,7 @@ function renderSnapshot(snapshot) {
       meta.textContent = `${state.chunkCount}/${state.totalChunks} chunks · ${state.durationMs} ms`;
     }
     if (hashEl) {
-      hashEl.textContent = `#${state.depHash ? state.depHash.slice(0, 8) : "--------"}`;
+      hashEl.textContent = `#${hashShort}`;
     }
     if (outEl) {
       if (state.status === "aborted") {
@@ -229,11 +265,18 @@ function renderSnapshot(snapshot) {
   const complianceState = snapshot.nodeStates["node-compliance"].status;
   const finalState = snapshot.nodeStates["node-final-draft"].status;
 
-  document.getElementById("edge-topic-outline")?.setAttribute("data-state", outlineState);
-  document.getElementById("edge-audience-outline")?.setAttribute("data-state", outlineState);
-  document.getElementById("edge-constraints-compliance")?.setAttribute("data-state", complianceState);
-  document.getElementById("edge-outline-final")?.setAttribute("data-state", finalState);
-  document.getElementById("edge-compliance-final")?.setAttribute("data-state", finalState);
+  document
+    .getElementById("dag-conn-stage1")
+    ?.setAttribute("data-state", combineStageStatus(outlineState, complianceState));
+  document.getElementById("dag-conn-stage2")?.setAttribute("data-state", finalState);
+
+  if (embedStatusPill) {
+    if (outlineState === "streaming" || complianceState === "streaming" || finalState === "streaming") {
+      embedStatusPill.textContent = `Wave #${snapshot.metrics.generation} streaming`;
+    } else if (snapshot.metrics.generation > 0) {
+      embedStatusPill.textContent = `Wave #${snapshot.metrics.generation} settled · ${snapshot.metrics.abortedCount} aborts · ${snapshot.metrics.cacheHits} hits`;
+    }
+  }
 
   highlightElement(cacheInspectorJson, JSON.stringify(snapshot.cacheEntries, null, 2), "json");
   highlightElement(planInspectorJson, JSON.stringify(snapshot.lastPlan ?? {}, null, 2), "json");
@@ -321,6 +364,177 @@ const scheduler = new SignalDagScheduler({
   },
 });
 
+// Comparator & Abort-Storm live state
+/** @type {AbortController | null} */
+let activeComparatorController = null;
+/** @type {import("./lib/signal-dag.d.ts").RaceModeSummary | null} */
+let latestNaiveSummary = null;
+/** @type {import("./lib/signal-dag.d.ts").RaceModeSummary | null} */
+let latestControlledSummary = null;
+
+/**
+ * @param {import("./lib/signal-dag.d.ts").RaceWriteRecord[]} writes
+ * @returns {string}
+ */
+function formatWriteOrder(writes) {
+  if (writes.length === 0) return "Write order: streaming...";
+  const items = writes.slice(-8).map((w) => `rev ${w.rev}${w.stale ? " (STALE)" : " (fresh)"}`);
+  const prefix = writes.length > 8 ? `... (${writes.length} writes): ` : "Write order: ";
+  return `${prefix}${items.join(" -> ")}`;
+}
+
+/**
+ * @param {import("./lib/signal-dag.d.ts").RaceModeSummary} summary
+ * @param {boolean} isRunning
+ */
+function renderNaiveSummary(summary, isRunning) {
+  latestNaiveSummary = summary;
+  naiveStartedEl.textContent = String(summary.requestsStarted);
+  naiveAbortsEl.textContent = String(summary.abortsIssued);
+  naiveStaleEl.textContent = String(summary.staleWrites);
+  naiveRevEl.textContent =
+    summary.finalRev !== null ? `rev ${summary.finalRev}/${summary.expectedRev}` : "-";
+  naiveWritesEl.textContent = formatWriteOrder(summary.writes);
+  if (summary.finalOutput) {
+    naiveOutputEl.textContent = summary.finalOutput;
+  }
+
+  const state =
+    summary.staleWrites > 0
+      ? "stale-overwrite"
+      : isRunning
+        ? "running"
+        : summary.domCorrupted
+          ? "stale-overwrite"
+          : "verified";
+  naiveCard.setAttribute("data-state", state);
+  naiveStatusPill.setAttribute("data-state", state);
+  naiveStatusPill.textContent =
+    state === "stale-overwrite"
+      ? `${summary.staleWrites} stale write${summary.staleWrites === 1 ? "" : "s"}`
+      : isRunning
+        ? "racing..."
+        : "settled";
+
+  if (latestControlledSummary) {
+    const avoided = Math.max(0, summary.staleWrites - latestControlledSummary.staleWrites);
+    controlledAvoidedEl.textContent = String(avoided);
+  }
+}
+
+/**
+ * @param {import("./lib/signal-dag.d.ts").RaceModeSummary} summary
+ * @param {boolean} isRunning
+ */
+function renderControlledSummary(summary, isRunning) {
+  latestControlledSummary = summary;
+  controlledStartedEl.textContent = String(summary.requestsStarted);
+  controlledAbortsEl.textContent = String(summary.abortsIssued);
+  const avoided = latestNaiveSummary
+    ? Math.max(0, latestNaiveSummary.staleWrites - summary.staleWrites)
+    : 0;
+  controlledAvoidedEl.textContent = String(avoided);
+  controlledRevEl.textContent =
+    summary.finalRev !== null ? `rev ${summary.finalRev}/${summary.expectedRev}` : "-";
+  controlledWritesEl.textContent =
+    summary.writes.length > 0
+      ? `${formatWriteOrder(summary.writes)} · ${summary.abortsIssued} aborted`
+      : `Superseded aborts issued: ${summary.abortsIssued}`;
+  if (summary.finalOutput) {
+    controlledOutputEl.textContent = summary.finalOutput;
+  }
+
+  const state = summary.domCorrupted ? "stale-overwrite" : isRunning ? "running" : "verified";
+  controlledCard.setAttribute("data-state", state);
+  controlledStatusPill.setAttribute("data-state", state);
+  controlledStatusPill.textContent = isRunning
+    ? `${summary.abortsIssued} aborted`
+    : summary.domCorrupted
+      ? "mismatch"
+      : "0 stale writes";
+}
+
+/**
+ * Executes either the 3-edit inverted-latency race or the 20-edit abort-storm comparison.
+ * @param {"race" | "storm"} kind
+ */
+async function executeComparison(kind) {
+  if (activeComparatorController) {
+    activeComparatorController.abort("superseded");
+  }
+  const controller = new AbortController();
+  activeComparatorController = controller;
+  latestNaiveSummary = null;
+  latestControlledSummary = null;
+
+  btnRunRace.disabled = true;
+  btnRunStorm.disabled = true;
+
+  const isStorm = kind === "storm";
+  const label = isStorm ? "Abort-Storm (20 edits / 300ms)" : "Inverted-Latency Race (3 edits)";
+  comparatorSummary.setAttribute("data-state", "running");
+  comparatorSummary.textContent = `Running ${label} against POST /api/stream-step...`;
+  naiveOutputEl.textContent = "Dispatching uncancelled fetch() requests...";
+  controlledOutputEl.textContent = "Dispatching AbortController-managed DAG requests...";
+
+  appendWireLog(
+    "mutation",
+    isStorm ? "STORM" : "RACE",
+    scheduler.getSnapshot().metrics.generation,
+    `Started ${label} (Naive uncancelled fetch vs Controlled SignalDagScheduler)`
+  );
+
+  try {
+    const result = isStorm
+      ? await runAbortStorm({
+          count: 20,
+          windowMs: 300,
+          maxChunkDelayMs: 45,
+          minChunkDelayMs: 5,
+          audience: audienceSelect.value,
+          constraints: constraintsSelect.value,
+          executor: comparatorExecutor,
+          signal: controller.signal,
+          onNaiveUpdate: (s) => renderNaiveSummary(s, true),
+          onControlledUpdate: (s) => renderControlledSummary(s, true),
+        })
+      : await runNaiveVsControlledComparison({
+          revisions: DEFAULT_INVERTED_RACE_REVISIONS.map((r) => ({ ...r })),
+          audience: audienceSelect.value,
+          constraints: constraintsSelect.value,
+          executor: comparatorExecutor,
+          signal: controller.signal,
+          onNaiveUpdate: (s) => renderNaiveSummary(s, true),
+          onControlledUpdate: (s) => renderControlledSummary(s, true),
+        });
+
+    if (controller.signal.aborted) return;
+
+    renderNaiveSummary(result.naive, false);
+    renderControlledSummary(result.controlled, false);
+    controlledAvoidedEl.textContent = String(result.staleWritesAvoided);
+
+    comparatorSummary.setAttribute("data-state", "verified");
+    comparatorSummary.textContent =
+      `${label} finished in ${result.durationMs}ms · ` +
+      `Naive: ${result.naive.requestsStarted} started, 0 aborts, ${result.naive.staleWrites} stale DOM write(s) (ended on rev ${result.naive.finalRev}/${result.naive.expectedRev}) · ` +
+      `Controlled: ${result.controlled.requestsStarted} started, ${result.controlled.abortsIssued} aborted, 0 stale writes (${result.staleWritesAvoided} stale write(s) avoided, ended on rev ${result.controlled.finalRev}/${result.controlled.expectedRev}).`;
+
+    appendWireLog(
+      "complete",
+      isStorm ? "STORM DONE" : "RACE DONE",
+      scheduler.getSnapshot().metrics.generation,
+      `Naive staleWrites=${result.naive.staleWrites} (final rev ${result.naive.finalRev}) vs Controlled aborts=${result.controlled.abortsIssued}, staleWrites=${result.controlled.staleWrites} (avoided=${result.staleWritesAvoided})`
+    );
+  } finally {
+    if (activeComparatorController === controller) {
+      activeComparatorController = null;
+      btnRunRace.disabled = false;
+      btnRunStorm.disabled = false;
+    }
+  }
+}
+
 const topicObserver = new MutationObserver((records) => {
   const firstType = records[0]?.type ?? "characterData";
   const nextTopic = readTopicText();
@@ -356,6 +570,7 @@ constraintsSelect.addEventListener("change", () => {
   void scheduler.updateSignal("constraints", constraintsSelect.value);
 });
 
+/** @type {number[]} */
 let burstTimers = [];
 function clearBurstTimers() {
   for (const timer of burstTimers) {
@@ -363,6 +578,14 @@ function clearBurstTimers() {
   }
   burstTimers = [];
 }
+
+btnRunRace.addEventListener("click", () => {
+  void executeComparison("race");
+});
+
+btnRunStorm.addEventListener("click", () => {
+  void executeComparison("storm");
+});
 
 btnTryBurst.addEventListener("click", () => {
   clearBurstTimers();
@@ -404,6 +627,12 @@ btnTryDomEdit.addEventListener("click", () => {
 
 btnAbortAll.addEventListener("click", () => {
   clearBurstTimers();
+  if (activeComparatorController) {
+    activeComparatorController.abort("manual-abort");
+    activeComparatorController = null;
+    btnRunRace.disabled = false;
+    btnRunStorm.disabled = false;
+  }
   scheduler.abortAll("manual-abort");
   renderSnapshot(scheduler.getSnapshot());
 });
@@ -421,7 +650,7 @@ btnClearLog.addEventListener("click", () => {
   }
 });
 
-// Syntax-highlight static setup code blocks via pure DOM APIs (zero innerHTML).
+// Syntax-highlight static setup code blocks via pure DOM APIs.
 for (const codeEl of document.querySelectorAll("code[data-lang]")) {
   if (codeEl instanceof HTMLElement && codeEl !== cacheInspectorJson && codeEl !== planInspectorJson) {
     highlightElement(codeEl);

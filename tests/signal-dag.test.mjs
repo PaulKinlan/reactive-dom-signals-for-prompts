@@ -1,11 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  DAG_SPEC,
   DEFAULT_SIGNALS,
   SignalDagScheduler,
+  buildAbortStormRevisions,
   computeDependencyHash,
+  createFetchStepExecutor,
   getDirtyComputeNodes,
   planRecompute,
+  readNdjsonStream,
+  runAbortStorm,
+  runNaiveVsControlledComparison,
 } from "../public/lib/signal-dag.js";
 import worker from "../src/worker.ts";
 
@@ -377,4 +383,285 @@ test("Worker serves GET / with frame-ancestors CSP and streams POST /api/stream-
     mockEnv
   );
   assert.equal(badRes.status, 400);
+});
+
+test("DAG_SPEC defines 6 nodes (3 source signals, 3 compute nodes)", () => {
+  const entries = Object.values(DAG_SPEC);
+  assert.equal(entries.length, 6);
+  assert.equal(entries.filter((n) => n.kind === "signal").length, 3);
+  assert.equal(entries.filter((n) => n.kind === "compute").length, 3);
+});
+
+test("readNdjsonStream and createFetchStepExecutor parse split NDJSON chunks without duplication", async () => {
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode('{"seq":1,"total":2,"delta":"Part A "}\n{"seq":2,'));
+      controller.enqueue(encoder.encode('"total":2,"delta":"Part B"}'));
+      controller.close();
+    },
+  });
+
+  const frames = [];
+  await readNdjsonStream(stream, (frame) => frames.push(frame));
+  assert.equal(frames.length, 2);
+  assert.equal(frames[0].delta, "Part A ");
+  assert.equal(frames[1].delta, "Part B");
+
+  const recordedRequests = [];
+  const executor = createFetchStepExecutor({
+    chunkDelayMs: 12,
+    onRequest: (info) => recordedRequests.push(info),
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      assert.equal(body.chunkDelayMs, 12);
+      const responseStream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode('{"seq":1,"total":1,"delta":"OK-NDJSON"}\n'));
+          controller.close();
+        },
+      });
+      return new Response(responseStream, {
+        status: 200,
+        headers: { "Content-Type": "application/x-ndjson" },
+      });
+    },
+  });
+
+  const chunks = [];
+  const res = await executor(
+    "node-outline",
+    {
+      nodeId: "node-outline",
+      inputs: { topic: "Shared Reader", audience: "browser-engineers" },
+      depHash: "1122334455667788",
+      generation: 1,
+      onChunk: (delta) => chunks.push(delta),
+    },
+    new AbortController().signal
+  );
+
+  assert.equal(typeof res === "string" ? res : res.text, "OK-NDJSON");
+  assert.deepEqual(chunks, ["OK-NDJSON"]);
+  assert.equal(recordedRequests.length, 1);
+  assert.equal(recordedRequests[0].chunkDelayMs, 12);
+});
+
+test("planned cache-hit steps resolve inline without redundant runNode calls", async () => {
+  const scheduler = new SignalDagScheduler({
+    executor: async (nodeId, context) => {
+      if (nodeId === "node-outline") return `OUT(${context.inputs.topic}|${context.inputs.audience})`;
+      if (nodeId === "node-compliance") return `CMP(${context.inputs.constraints})`;
+      return `FIN(${context.inputs.outline}+${context.inputs.compliance})`;
+    },
+  });
+
+  await scheduler.runAll();
+  await scheduler.updateSignal("audience", "edge-architects");
+
+  let runNodeCalls = 0;
+  const origRunNode = scheduler.runNode.bind(scheduler);
+  scheduler.runNode = async (...args) => {
+    runNodeCalls += 1;
+    return origRunNode(...args);
+  };
+
+  // Reverting audience back to DEFAULT_SIGNALS.audience makes all 3 steps cache-hit / reuse-sibling
+  const reverted = await scheduler.updateSignal("audience", DEFAULT_SIGNALS.audience);
+  assert.equal(runNodeCalls, 0, "Expected planned cache-hit steps to resolve inline without calling runNode()");
+  assert.equal(reverted.results["node-outline"]?.status, "cached");
+  assert.equal(reverted.results["node-compliance"]?.status, "cached");
+  assert.equal(reverted.results["node-final-draft"]?.status, "cached");
+});
+
+test("runNaiveVsControlledComparison proves inverted-latency stale DOM overwrite vs zero stale writes", async () => {
+  const revisions = [
+    { rev: 1, topic: "Slow edit [rev 1]", delayOffsetMs: 0, chunkDelayMs: 90 },
+    { rev: 2, topic: "Medium edit [rev 2]", delayOffsetMs: 15, chunkDelayMs: 45 },
+    { rev: 3, topic: "Fast latest edit [rev 3]", delayOffsetMs: 30, chunkDelayMs: 8 },
+  ];
+
+  const mockExecutor = async (_nodeId, context, signal) => {
+    const ms = context.chunkDelayMs ?? 10;
+    await abortableWait(ms, signal);
+    const text = `OUTLINE:${context.inputs.topic}`;
+    context.onChunk(text, { seq: 1, total: 1 });
+    return { text, chunkCount: 1 };
+  };
+
+  const result = await runNaiveVsControlledComparison({
+    revisions,
+    executor: mockExecutor,
+  });
+
+  // Naive uncancelled path: rev 3 finishes first, then rev 2 and rev 1 overwrite it
+  assert.equal(result.naive.requestsStarted, 3);
+  assert.equal(result.naive.abortsIssued, 0);
+  assert.equal(result.naive.completedCount, 3);
+  assert.equal(result.naive.staleWrites, 2);
+  assert.equal(result.naive.finalRev, 1);
+  assert.equal(result.naive.expectedRev, 3);
+  assert.equal(result.naive.domCorrupted, true);
+  assert.match(result.naive.finalOutput, /rev 1/);
+
+  // Controlled AbortController DAG path: rev 1 & rev 2 aborted, only rev 3 commits
+  assert.equal(result.controlled.requestsStarted, 3);
+  assert.equal(result.controlled.abortsIssued, 2);
+  assert.equal(result.controlled.completedCount, 1);
+  assert.equal(result.controlled.staleWrites, 0);
+  assert.equal(result.controlled.finalRev, 3);
+  assert.equal(result.controlled.expectedRev, 3);
+  assert.equal(result.controlled.domCorrupted, false);
+  assert.match(result.controlled.finalOutput, /rev 3/);
+  assert.equal(result.staleWritesAvoided, 2);
+});
+
+test("runAbortStorm accounts for 20 rapid edits, aborts issued, and stale DOM writes avoided", async () => {
+  const generated = buildAbortStormRevisions({
+    count: 20,
+    windowMs: 60,
+    maxChunkDelayMs: 100,
+    minChunkDelayMs: 5,
+  });
+  assert.equal(generated.length, 20);
+  assert.equal(generated[0].rev, 1);
+  assert.equal(generated[19].rev, 20);
+  assert.ok(generated[0].chunkDelayMs > generated[19].chunkDelayMs);
+
+  const mockExecutor = async (_nodeId, context, signal) => {
+    const ms = context.chunkDelayMs ?? 10;
+    await abortableWait(ms, signal);
+    const text = `STORM:${context.inputs.topic}`;
+    context.onChunk(text, { seq: 1, total: 1 });
+    return { text, chunkCount: 1 };
+  };
+
+  const result = await runAbortStorm({
+    count: 20,
+    windowMs: 60,
+    maxChunkDelayMs: 100,
+    minChunkDelayMs: 5,
+    executor: mockExecutor,
+  });
+
+  assert.equal(result.naive.requestsStarted, 20);
+  assert.equal(result.naive.abortsIssued, 0);
+  assert.equal(result.naive.completedCount, 20);
+  assert.ok(result.naive.staleWrites >= 10, `Expected >=10 naive stale writes, got ${result.naive.staleWrites}`);
+  assert.equal(result.naive.domCorrupted, true);
+  assert.notEqual(result.naive.finalRev, 20);
+
+  assert.equal(result.controlled.requestsStarted, 20);
+  assert.equal(result.controlled.abortsIssued, 19);
+  assert.equal(result.controlled.completedCount, 1);
+  assert.equal(result.controlled.staleWrites, 0);
+  assert.equal(result.controlled.finalRev, 20);
+  assert.equal(result.controlled.domCorrupted, false);
+  assert.equal(result.staleWritesAvoided, result.naive.staleWrites);
+});
+
+test("SignalDagScheduler handles node-error and recovers cleanly on subsequent edits", async () => {
+  const events = [];
+  let failOutline = true;
+
+  const scheduler = new SignalDagScheduler({
+    onEvent: (ev) => events.push(ev),
+    executor: async (nodeId, context) => {
+      if (nodeId === "node-outline" && failOutline) {
+        throw new Error("Simulated upstream HTTP 503");
+      }
+      if (nodeId === "node-outline") return `OUTLINE:${context.inputs.topic}`;
+      if (nodeId === "node-compliance") return `COMPLIANCE:${context.inputs.constraints}`;
+      return `FINAL(${context.inputs.outline}|${context.inputs.compliance})`;
+    },
+  });
+
+  const failedWave = await scheduler.runAll();
+  assert.equal(failedWave.results["node-outline"]?.status, "error");
+  assert.equal(failedWave.results["node-compliance"]?.status, "completed");
+  assert.equal(failedWave.results["node-final-draft"], undefined);
+  assert.equal(scheduler.getSnapshot().nodeStates["node-outline"].status, "error");
+  assert.match(scheduler.getSnapshot().nodeStates["node-outline"].error ?? "", /HTTP 503/);
+  assert.ok(events.some((ev) => ev.type === "node-error" && ev.nodeId === "node-outline"));
+
+  // Recover on next edit while reusing the already-completed compliance node
+  failOutline = false;
+  const recoveredWave = await scheduler.updateSignal("topic", "Recovered Topic");
+  assert.equal(recoveredWave.results["node-outline"]?.status, "completed");
+  assert.equal(recoveredWave.results["node-compliance"]?.status, "cached");
+  assert.equal(recoveredWave.results["node-final-draft"]?.status, "completed");
+  assert.equal(scheduler.getSnapshot().nodeStates["node-outline"].error, null);
+  assert.match(recoveredWave.results["node-final-draft"]?.output ?? "", /Recovered Topic/);
+});
+
+test("SignalDagScheduler performs downstream output early-cutoff when upstream emits identical output", async () => {
+  const calls = [];
+  const scheduler = new SignalDagScheduler({
+    initialSignals: {
+      topic: "Normalize   whitespace   topic",
+      audience: "browser-engineers",
+      constraints: "strict-csp-zero-innerhtml",
+    },
+    executor: async (nodeId, context) => {
+      calls.push(nodeId);
+      if (nodeId === "node-outline") {
+        // Canonicalize whitespace/case so semantically equivalent topics emit identical output
+        const normalized = context.inputs.topic.replace(/\s+/g, " ").trim().toLowerCase();
+        return `OUTLINE_CANON:${normalized}|${context.inputs.audience}`;
+      }
+      if (nodeId === "node-compliance") {
+        return `COMPLIANCE:${context.inputs.constraints}`;
+      }
+      return `FINAL(${context.inputs.outline}+${context.inputs.compliance})`;
+    },
+  });
+
+  // Cold run executes all 3 nodes
+  const cold = await scheduler.runAll();
+  assert.equal(cold.metrics.edgeRequests, 3);
+  assert.equal(calls.filter((id) => id === "node-final-draft").length, 1);
+
+  // Semantically equivalent topic string (different raw input -> node-outline runs, emits same output)
+  const cutoffWave = await scheduler.updateSignal("topic", "normalize whitespace topic");
+  assert.equal(cutoffWave.results["node-outline"]?.status, "completed");
+  assert.equal(cutoffWave.results["node-outline"]?.fromCache, false);
+  assert.equal(cutoffWave.results["node-compliance"]?.status, "cached");
+  assert.equal(cutoffWave.results["node-final-draft"]?.status, "cached");
+  assert.equal(cutoffWave.results["node-final-draft"]?.fromCache, true);
+  assert.equal(cutoffWave.results["node-final-draft"]?.reason, "early-cutoff");
+
+  // Only node-outline made a new edge request; node-final-draft avoided recomputation completely
+  assert.equal(cutoffWave.metrics.edgeRequests, 4);
+  assert.equal(calls.filter((id) => id === "node-outline").length, 2);
+  assert.equal(calls.filter((id) => id === "node-final-draft").length, 1);
+});
+
+test("SignalDagScheduler awaits in-flight sibling node when unrelated signal mutates", async () => {
+  let complianceRuns = 0;
+  const scheduler = new SignalDagScheduler({
+    executor: async (nodeId, context, signal) => {
+      if (nodeId === "node-compliance") {
+        complianceRuns += 1;
+        await abortableWait(60, signal);
+        return `COMPLIANCE:${context.inputs.constraints}`;
+      }
+      if (nodeId === "node-outline") {
+        await abortableWait(25, signal);
+        return `OUTLINE:${context.inputs.topic}`;
+      }
+      return `FINAL(${context.inputs.outline}|${context.inputs.compliance})`;
+    },
+  });
+
+  const wave1 = scheduler.runAll();
+  // Mutate topic while node-compliance is still streaming (at 10ms)
+  await new Promise((r) => setTimeout(r, 10));
+  const wave2 = scheduler.updateSignal("topic", "Edited While Compliance Streaming");
+
+  const [r1, r2] = await Promise.all([wave1, wave2]);
+  assert.equal(r1.superseded, true);
+  assert.equal(r2.superseded, false);
+  assert.equal(complianceRuns, 1, "Unrelated topic edit must not abort or re-run in-flight node-compliance");
+  assert.equal(r2.plan.steps.find((s) => s.nodeId === "node-compliance")?.action, "await-inflight");
+  assert.match(r2.results["node-final-draft"]?.output ?? "", /Edited While Compliance Streaming/);
 });

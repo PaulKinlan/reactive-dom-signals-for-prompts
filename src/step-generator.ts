@@ -48,7 +48,7 @@ const CONSTRAINT_POLICIES: Record<string, string[]> = {
   ],
   "wcag-aa-no-motion": [
     "All live status badges satisfy >= 4.5:1 text contrast on warm archival paper and #18181b dark panes.",
-    "SVG DAG animations disable automatically when prefers-reduced-motion: reduce matches.",
+    "DAG animations disable automatically when prefers-reduced-motion: reduce matches.",
     "Scrollable log and code <pre> regions carry tabindex='0' for keyboard scrolling.",
     "Interactive disclosures use native <details name='wire'> with full keyboard semantics.",
   ],

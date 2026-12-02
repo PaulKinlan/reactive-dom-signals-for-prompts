@@ -61,6 +61,7 @@ export interface PlanStep {
   depHash: string | null;
   shouldAbortActive: boolean;
   cachedOutput: string | null;
+  cachedChunkCount?: number;
   reason: string;
 }
 
@@ -79,6 +80,7 @@ export interface ExecutorContext {
   inputs: Record<string, string>;
   depHash: string;
   generation: number;
+  chunkDelayMs?: number;
   onChunk: (chunkText: string, meta?: { seq?: number; total?: number; elapsedMs?: number }) => void;
 }
 
@@ -87,6 +89,33 @@ export type StepExecutor = (
   context: ExecutorContext,
   signal: AbortSignal
 ) => Promise<string | { text: string; chunkCount?: number }>;
+
+export interface NdjsonFrame {
+  seq?: number;
+  total?: number;
+  nodeId?: string;
+  depHash?: string | null;
+  generation?: number | null;
+  elapsedMs?: number;
+  delta?: string;
+  done?: boolean;
+}
+
+export interface FetchExecutorRequestInfo {
+  nodeId: ComputeNodeId;
+  depHash: string;
+  generation: number;
+  chunkDelayMs: number;
+}
+
+export interface FetchExecutorOptions {
+  endpoint?: string;
+  chunkDelayMs?: number;
+  getChunkDelayMs?: (nodeId: ComputeNodeId, context: ExecutorContext) => number;
+  onRequest?: (info: FetchExecutorRequestInfo) => void;
+  onResponse?: (response: Response, info: FetchExecutorRequestInfo) => void;
+  fetchImpl?: typeof fetch;
+}
 
 export interface SchedulerMetrics {
   abortedCount: number;
@@ -161,10 +190,71 @@ export interface SignalDagSchedulerOptions {
   onEvent?: (event: SchedulerEvent) => void;
 }
 
+export interface RaceRevision {
+  rev: number;
+  topic: string;
+  delayOffsetMs: number;
+  chunkDelayMs: number;
+}
+
+export interface RaceWriteRecord {
+  rev: number;
+  topic: string;
+  writtenAtMs: number;
+  stale: boolean;
+  expectedRev: number;
+  outputPreview: string;
+}
+
+export interface RaceModeSummary {
+  mode: "naive" | "controlled";
+  requestsStarted: number;
+  abortsIssued: number;
+  completedCount: number;
+  staleWrites: number;
+  finalRev: number | null;
+  expectedRev: number;
+  finalOutput: string;
+  domCorrupted: boolean;
+  writes: RaceWriteRecord[];
+}
+
+export interface RaceComparisonOptions {
+  revisions?: RaceRevision[];
+  audience?: string;
+  constraints?: string;
+  executor?: StepExecutor;
+  onNaiveUpdate?: (summary: RaceModeSummary) => void;
+  onControlledUpdate?: (summary: RaceModeSummary) => void;
+  signal?: AbortSignal;
+}
+
+export interface RaceComparisonResult {
+  revisions: RaceRevision[];
+  naive: RaceModeSummary;
+  controlled: RaceModeSummary;
+  staleWritesAvoided: number;
+  durationMs: number;
+}
+
+export interface AbortStormOptions {
+  count?: number;
+  windowMs?: number;
+  maxChunkDelayMs?: number;
+  minChunkDelayMs?: number;
+  audience?: string;
+  constraints?: string;
+  executor?: StepExecutor;
+  onNaiveUpdate?: (summary: RaceModeSummary) => void;
+  onControlledUpdate?: (summary: RaceModeSummary) => void;
+  signal?: AbortSignal;
+}
+
 export const SIGNAL_KEYS: readonly SignalKey[];
 export const COMPUTE_ORDER: readonly ComputeNodeId[];
 export const DAG_SPEC: Record<DagNodeId, NodeSpec>;
 export const DEFAULT_SIGNALS: SignalValues;
+export const DEFAULT_INVERTED_RACE_REVISIONS: readonly RaceRevision[];
 
 export function canonicalJson(value: unknown): string;
 export function computeDependencyHash(nodeId: ComputeNodeId, inputs: Record<string, string>): string;
@@ -179,6 +269,21 @@ export function planRecompute(
   changedKey: SignalKey | "all" | null,
   newValues?: Partial<SignalValues>
 ): RecomputePlan;
+export function readNdjsonStream(
+  body: ReadableStream<Uint8Array>,
+  onFrame: (frame: NdjsonFrame) => void
+): Promise<void>;
+export function createFetchStepExecutor(options?: FetchExecutorOptions): StepExecutor;
+export function buildAbortStormRevisions(options?: {
+  count?: number;
+  windowMs?: number;
+  maxChunkDelayMs?: number;
+  minChunkDelayMs?: number;
+}): RaceRevision[];
+export function runNaiveVsControlledComparison(
+  options?: RaceComparisonOptions
+): Promise<RaceComparisonResult>;
+export function runAbortStorm(options?: AbortStormOptions): Promise<RaceComparisonResult>;
 
 export class SignalDagScheduler {
   constructor(options?: SignalDagSchedulerOptions);
@@ -191,7 +296,13 @@ export class SignalDagScheduler {
   runNode(
     nodeId: ComputeNodeId,
     inputs: Record<string, string>,
-    options?: { generation?: number; bypassCache?: boolean; signal?: AbortSignal }
+    options?: {
+      generation?: number;
+      bypassCache?: boolean;
+      signal?: AbortSignal;
+      chunkDelayMs?: number;
+      cacheHitReason?: string;
+    }
   ): Promise<RunNodeResult>;
   abortAll(reason?: string): number;
 }

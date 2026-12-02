@@ -35,6 +35,28 @@ export const DAG_SPEC = Object.freeze({
   }),
 });
 
+/** @type {readonly import("./signal-dag.d.ts").RaceRevision[]} */
+export const DEFAULT_INVERTED_RACE_REVISIONS = Object.freeze([
+  Object.freeze({
+    rev: 1,
+    topic: "Slow superseded edit [rev 1 · 130ms/chunk]",
+    delayOffsetMs: 0,
+    chunkDelayMs: 130,
+  }),
+  Object.freeze({
+    rev: 2,
+    topic: "Mid-flight edit [rev 2 · 65ms/chunk]",
+    delayOffsetMs: 120,
+    chunkDelayMs: 65,
+  }),
+  Object.freeze({
+    rev: 3,
+    topic: "Latest rapid edit [rev 3 · 15ms/chunk]",
+    delayOffsetMs: 240,
+    chunkDelayMs: 15,
+  }),
+]);
+
 /**
  * Deterministic canonical JSON serialization with sorted keys.
  * @param {unknown} value
@@ -217,6 +239,7 @@ export function planRecompute(prevState, changedKey, newValues = {}) {
           depHash,
           shouldAbortActive: false,
           cachedOutput: cloned,
+          cachedChunkCount: prevSnap.chunkCount || 8,
           reason: "upstream-unchanged",
         });
         continue;
@@ -232,6 +255,7 @@ export function planRecompute(prevState, changedKey, newValues = {}) {
           depHash,
           shouldAbortActive: false,
           cachedOutput: cloned,
+          cachedChunkCount: cacheEntry.chunkCount || 8,
           reason: "memo-cache-hit",
         });
         continue;
@@ -266,6 +290,7 @@ export function planRecompute(prevState, changedKey, newValues = {}) {
           depHash,
           shouldAbortActive,
           cachedOutput: cloned,
+          cachedChunkCount: cacheEntry.chunkCount || 8,
           reason: "memo-cache-hit",
         });
         continue;
@@ -327,34 +352,15 @@ function createIdleNodeSnapshot(nodeId) {
 }
 
 /**
- * Default Edge Worker streaming executor over /api/stream-step.
- * @param {import("./signal-dag.d.ts").ComputeNodeId} nodeId
- * @param {import("./signal-dag.d.ts").ExecutorContext} context
- * @param {AbortSignal} signal
- * @returns {Promise<{ text: string, chunkCount: number }>}
+ * Shared NDJSON ReadableStream consumer used by both client UI and default scheduler executor.
+ * @param {ReadableStream<Uint8Array>} body
+ * @param {(frame: import("./signal-dag.d.ts").NdjsonFrame) => void} onFrame
+ * @returns {Promise<void>}
  */
-async function defaultFetchExecutor(nodeId, context, signal) {
-  const response = await fetch("/api/stream-step", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      nodeId,
-      inputs: context.inputs,
-      depHash: context.depHash,
-      generation: context.generation,
-    }),
-    signal,
-  });
-
-  if (!response.ok || !response.body) {
-    throw new Error(`HTTP ${response.status} streaming ${nodeId}`);
-  }
-
-  const reader = response.body.getReader();
+export async function readNdjsonStream(body, onFrame) {
+  const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
-  let fullText = "";
-  let chunkCount = 0;
 
   try {
     while (true) {
@@ -366,37 +372,87 @@ async function defaultFetchExecutor(nodeId, context, signal) {
         const line = buffer.slice(0, newlineIndex).trim();
         buffer = buffer.slice(newlineIndex + 1);
         if (line) {
-          const parsed = JSON.parse(line);
-          const delta = String(parsed.delta ?? "");
-          fullText += delta;
-          chunkCount += 1;
-          context.onChunk(delta, {
-            seq: Number(parsed.seq ?? chunkCount),
-            total: Number(parsed.total ?? 8),
-            elapsedMs: Number(parsed.elapsedMs ?? 0),
-          });
+          onFrame(/** @type {import("./signal-dag.d.ts").NdjsonFrame} */ (JSON.parse(line)));
         }
         newlineIndex = buffer.indexOf("\n");
       }
     }
     const tail = buffer.trim();
     if (tail) {
-      const parsed = JSON.parse(tail);
-      const delta = String(parsed.delta ?? "");
-      fullText += delta;
-      chunkCount += 1;
-      context.onChunk(delta, {
-        seq: Number(parsed.seq ?? chunkCount),
-        total: Number(parsed.total ?? 8),
-        elapsedMs: Number(parsed.elapsedMs ?? 0),
-      });
+      onFrame(/** @type {import("./signal-dag.d.ts").NdjsonFrame} */ (JSON.parse(tail)));
     }
   } finally {
     reader.releaseLock();
   }
-
-  return { text: fullText, chunkCount };
 }
+
+/**
+ * Creates a parameterized Edge Worker streaming executor over /api/stream-step.
+ * @param {import("./signal-dag.d.ts").FetchExecutorOptions} [options]
+ * @returns {import("./signal-dag.d.ts").StepExecutor}
+ */
+export function createFetchStepExecutor(options = {}) {
+  const endpoint = options.endpoint ?? "/api/stream-step";
+
+  return async function fetchStepExecutor(nodeId, context, signal) {
+    const fetchFn = options.fetchImpl ?? fetch;
+    const rawDelay =
+      typeof context.chunkDelayMs === "number"
+        ? context.chunkDelayMs
+        : typeof options.getChunkDelayMs === "function"
+          ? options.getChunkDelayMs(nodeId, context)
+          : options.chunkDelayMs;
+    const chunkDelayMs =
+      typeof rawDelay === "number" && Number.isFinite(rawDelay) ? Math.max(0, Math.floor(rawDelay)) : 90;
+
+    const reqInfo = {
+      nodeId,
+      depHash: context.depHash,
+      generation: context.generation,
+      chunkDelayMs,
+    };
+    options.onRequest?.(reqInfo);
+
+    const startedAt = Date.now();
+    const response = await fetchFn(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        nodeId,
+        inputs: context.inputs,
+        depHash: context.depHash,
+        generation: context.generation,
+        chunkDelayMs,
+      }),
+      signal,
+    });
+
+    options.onResponse?.(response, reqInfo);
+
+    if (!response.ok || !response.body) {
+      throw new Error(`HTTP ${response.status} streaming ${nodeId}`);
+    }
+
+    let fullText = "";
+    let chunkCount = 0;
+
+    await readNdjsonStream(response.body, (frame) => {
+      const delta = String(frame.delta ?? "");
+      fullText += delta;
+      chunkCount += 1;
+      context.onChunk(delta, {
+        seq: Number(frame.seq ?? chunkCount),
+        total: Number(frame.total ?? 8),
+        elapsedMs:
+          typeof frame.elapsedMs === "number" ? frame.elapsedMs : Math.max(0, Date.now() - startedAt),
+      });
+    });
+
+    return { text: fullText, chunkCount };
+  };
+}
+
+const defaultFetchExecutor = createFetchStepExecutor();
 
 /**
  * Checks whether an error or reason represents cancellation.
@@ -466,6 +522,49 @@ export class SignalDagScheduler {
       timestamp: new Date().toISOString(),
       metrics: this._metrics(),
     });
+  }
+
+  /**
+   * Applies a planned cache hit or sibling reuse without redundant hashing or cache lookups.
+   * @param {import("./signal-dag.d.ts").ComputeNodeId} nodeId
+   * @param {import("./signal-dag.d.ts").PlanStep} step
+   * @param {number} waveGen
+   * @returns {import("./signal-dag.d.ts").RunNodeResult}
+   */
+  _applyPlannedCacheStep(nodeId, step, waveGen) {
+    const cloned = structuredClone(step.cachedOutput ?? "");
+    const chunkCount = step.cachedChunkCount ?? (this._nodeStates[nodeId].chunkCount || 8);
+    const reason = step.action === "reuse-sibling" ? "reuse-sibling" : step.reason || "memo-cache-hit";
+    this._cacheHits += 1;
+    this._nodeStates[nodeId] = {
+      nodeId,
+      status: "cached",
+      output: cloned,
+      partialText: cloned,
+      chunkCount,
+      totalChunks: chunkCount || 8,
+      depHash: step.depHash,
+      durationMs: 0,
+      generation: waveGen,
+      error: null,
+    };
+    this._emit({
+      type: "node-cache-hit",
+      generation: waveGen,
+      nodeId,
+      depHash: step.depHash,
+      reason,
+      output: cloned,
+    });
+    return {
+      nodeId,
+      status: "cached",
+      depHash: step.depHash ?? "",
+      output: cloned,
+      fromCache: true,
+      reason,
+      durationMs: 0,
+    };
   }
 
   /**
@@ -677,36 +776,13 @@ export class SignalDagScheduler {
       const step = stepById.get(nodeId);
       if (!step) return;
 
-      if (step.action === "reuse-sibling" && step.cachedOutput !== null) {
-        const cloned = structuredClone(step.cachedOutput);
-        this._cacheHits += 1;
-        this._nodeStates[nodeId] = {
-          ...this._nodeStates[nodeId],
-          status: "cached",
-          output: cloned,
-          partialText: cloned,
-          depHash: step.depHash,
-          generation: waveGen,
-          error: null,
-        };
-        this._emit({
-          type: "node-cache-hit",
-          generation: waveGen,
-          nodeId,
-          depHash: step.depHash,
-          reason: "reuse-sibling",
-          output: cloned,
-        });
-        stageOutputs[nodeId] = cloned;
-        results[nodeId] = {
-          nodeId,
-          status: "cached",
-          depHash: step.depHash ?? "",
-          output: cloned,
-          fromCache: true,
-          reason: "reuse-sibling",
-          durationMs: 0,
-        };
+      if (
+        (step.action === "reuse-sibling" || step.action === "cache-hit") &&
+        step.cachedOutput !== null
+      ) {
+        const cachedRes = this._applyPlannedCacheStep(nodeId, step, waveGen);
+        stageOutputs[nodeId] = cachedRes.output;
+        results[nodeId] = cachedRes;
         return;
       }
 
@@ -751,39 +827,24 @@ export class SignalDagScheduler {
 
     if (outlineOk && complianceOk) {
       const finalStep = stepById.get("node-final-draft");
-      if (finalStep?.action === "reuse-sibling" && finalStep.cachedOutput !== null) {
-        const cloned = structuredClone(finalStep.cachedOutput);
-        this._cacheHits += 1;
-        this._nodeStates["node-final-draft"] = {
-          ...this._nodeStates["node-final-draft"],
-          status: "cached",
-          output: cloned,
-          partialText: cloned,
-          depHash: finalStep.depHash,
-          generation: waveGen,
-          error: null,
-        };
-        this._emit({
-          type: "node-cache-hit",
-          generation: waveGen,
-          nodeId: "node-final-draft",
-          depHash: finalStep.depHash,
-          reason: "reuse-sibling",
-          output: cloned,
-        });
-        results["node-final-draft"] = {
-          nodeId: "node-final-draft",
-          status: "cached",
-          depHash: finalStep.depHash ?? "",
-          output: cloned,
-          fromCache: true,
-          reason: "reuse-sibling",
-          durationMs: 0,
-        };
+      if (
+        finalStep &&
+        (finalStep.action === "reuse-sibling" || finalStep.action === "cache-hit") &&
+        finalStep.cachedOutput !== null
+      ) {
+        results["node-final-draft"] = this._applyPlannedCacheStep(
+          "node-final-draft",
+          finalStep,
+          waveGen
+        );
       } else {
+        const upstreamRecomputed =
+          results["node-outline"]?.fromCache === false ||
+          results["node-compliance"]?.fromCache === false;
         const finalInputs = buildNodeInputs("node-final-draft", plan.nextSignals, stageOutputs);
         const finalRes = await this.runNode("node-final-draft", finalInputs, {
           generation: waveGen,
+          cacheHitReason: upstreamRecomputed ? "early-cutoff" : "memo-cache-hit",
         });
         results["node-final-draft"] = finalRes;
       }
@@ -811,7 +872,7 @@ export class SignalDagScheduler {
    * memoization cache first, manages AbortController lifecycle, and streams chunks.
    * @param {import("./signal-dag.d.ts").ComputeNodeId} nodeId
    * @param {Record<string, string>} inputs
-   * @param {{ generation?: number, bypassCache?: boolean, signal?: AbortSignal }} [options]
+   * @param {{ generation?: number, bypassCache?: boolean, signal?: AbortSignal, chunkDelayMs?: number, cacheHitReason?: string }} [options]
    * @returns {Promise<import("./signal-dag.d.ts").RunNodeResult>}
    */
   async runNode(nodeId, inputs, options = {}) {
@@ -824,6 +885,7 @@ export class SignalDagScheduler {
       const cached = lookupCache(this._cache, depHash, canonicalInputs);
       if (cached) {
         const output = structuredClone(cached.output);
+        const reason = options.cacheHitReason ?? "memo-cache-hit";
         this._cacheHits += 1;
         this._nodeStates[nodeId] = {
           nodeId,
@@ -842,7 +904,7 @@ export class SignalDagScheduler {
           generation,
           nodeId,
           depHash,
-          reason: "memo-cache-hit",
+          reason,
           output,
         });
         return {
@@ -851,7 +913,7 @@ export class SignalDagScheduler {
           depHash,
           output,
           fromCache: true,
-          reason: "memo-cache-hit",
+          reason,
           durationMs: 0,
         };
       }
@@ -917,6 +979,7 @@ export class SignalDagScheduler {
             inputs: structuredClone(clonedInputs),
             depHash,
             generation,
+            chunkDelayMs: options.chunkDelayMs,
             onChunk: (chunkText, meta) => {
               if (controller.signal.aborted) return;
               streamedText += chunkText;
@@ -1052,4 +1115,299 @@ export class SignalDagScheduler {
     this._inFlight.set(nodeId, { controller, generation, promise: runPromise });
     return runPromise;
   }
+}
+
+/**
+ * Generates an inverted-latency sequence of rapid edits for the Abort-Storm torture test.
+ * @param {{ count?: number, windowMs?: number, maxChunkDelayMs?: number, minChunkDelayMs?: number }} [options]
+ * @returns {import("./signal-dag.d.ts").RaceRevision[]}
+ */
+export function buildAbortStormRevisions(options = {}) {
+  const count = Math.max(2, Math.floor(options.count ?? 20));
+  const windowMs = Math.max(0, Math.floor(options.windowMs ?? 300));
+  const maxChunkDelayMs = Math.max(1, Math.floor(options.maxChunkDelayMs ?? 45));
+  const minChunkDelayMs = Math.max(0, Math.min(maxChunkDelayMs, Math.floor(options.minChunkDelayMs ?? 5)));
+  const slowFloor =
+    maxChunkDelayMs >= 20 ? Math.max(minChunkDelayMs * 3, Math.min(18, maxChunkDelayMs)) : maxChunkDelayMs;
+
+  /** @type {import("./signal-dag.d.ts").RaceRevision[]} */
+  const revisions = [];
+  for (let i = 0; i < count; i += 1) {
+    const rev = i + 1;
+    const delayOffsetMs = count > 1 ? Math.round((i * windowMs) / (count - 1)) : 0;
+    const chunkDelayMs =
+      i === count - 1
+        ? minChunkDelayMs
+        : Math.round(maxChunkDelayMs - ((maxChunkDelayMs - slowFloor) * i) / Math.max(1, count - 2));
+    revisions.push({
+      rev,
+      topic: `Abort-storm edit [rev ${rev}/${count} · ${chunkDelayMs}ms/chunk]`,
+      delayOffsetMs,
+      chunkDelayMs,
+    });
+  }
+  return revisions;
+}
+
+/**
+ * Sleeps for ms unless aborted by signal.
+ * @param {number} ms
+ * @param {AbortSignal} [signal]
+ * @returns {Promise<void>}
+ */
+function sleepWithSignal(ms, signal) {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * Extracts a short single-line preview from node output.
+ * @param {string} output
+ * @returns {string}
+ */
+function previewOutput(output) {
+  const firstLine = output.split("\n").find((line) => line.trim().length > 0) ?? output;
+  const trimmed = firstLine.trim();
+  return trimmed.length > 72 ? `${trimmed.slice(0, 69)}...` : trimmed;
+}
+
+/**
+ * Runs an uncancelled imperative fetch path alongside a controlled AbortController DAG
+ * scheduler using identical edits and inverted latencies to demonstrate stale DOM overwrites.
+ * @param {import("./signal-dag.d.ts").RaceComparisonOptions} [options]
+ * @returns {Promise<import("./signal-dag.d.ts").RaceComparisonResult>}
+ */
+export async function runNaiveVsControlledComparison(options = {}) {
+  const revisions =
+    options.revisions && options.revisions.length > 0
+      ? options.revisions.map((r) => ({ ...r }))
+      : DEFAULT_INVERTED_RACE_REVISIONS.map((r) => ({ ...r }));
+  const audience = options.audience ?? DEFAULT_SIGNALS.audience;
+  const constraints = options.constraints ?? DEFAULT_SIGNALS.constraints;
+  const executor = options.executor ?? defaultFetchExecutor;
+  const outerSignal = options.signal;
+  const startedAt = Date.now();
+  const expectedRev = revisions[revisions.length - 1].rev;
+
+  /** @type {import("./signal-dag.d.ts").RaceModeSummary} */
+  const naive = {
+    mode: "naive",
+    requestsStarted: 0,
+    abortsIssued: 0,
+    completedCount: 0,
+    staleWrites: 0,
+    finalRev: null,
+    expectedRev,
+    finalOutput: "",
+    domCorrupted: false,
+    writes: [],
+  };
+
+  /** @type {import("./signal-dag.d.ts").RaceModeSummary} */
+  const controlled = {
+    mode: "controlled",
+    requestsStarted: 0,
+    abortsIssued: 0,
+    completedCount: 0,
+    staleWrites: 0,
+    finalRev: null,
+    expectedRev,
+    finalOutput: "",
+    domCorrupted: false,
+    writes: [],
+  };
+
+  let naiveDispatchedRev = 0;
+  let naiveHighestAppliedRev = 0;
+  let controlledDispatchedRev = 0;
+  let controlledHighestAppliedRev = 0;
+
+  const controlledScheduler = new SignalDagScheduler({
+    initialSignals: { topic: revisions[0].topic, audience, constraints },
+    executor,
+    onEvent(event) {
+      if (event.type === "node-aborted") {
+        controlled.abortsIssued = event.metrics.abortedCount;
+        options.onControlledUpdate?.(structuredClone(controlled));
+      } else if (event.type === "node-chunk" && event.nodeId === "node-outline") {
+        const snap = controlledScheduler.getSnapshot().nodeStates["node-outline"];
+        if (snap.generation === controlledDispatchedRev && snap.partialText) {
+          controlled.finalOutput = snap.partialText;
+          options.onControlledUpdate?.(structuredClone(controlled));
+        }
+      }
+    },
+  });
+
+  /** @type {Promise<void>[]} */
+  const naivePromises = [];
+  /** @type {Promise<void>[]} */
+  const controlledPromises = [];
+
+  for (const revSpec of revisions) {
+    const naiveTask = (async () => {
+      try {
+        await sleepWithSignal(revSpec.delayOffsetMs, outerSignal);
+      } catch {
+        return;
+      }
+      if (outerSignal?.aborted) return;
+
+      naiveDispatchedRev = Math.max(naiveDispatchedRev, revSpec.rev);
+      naive.requestsStarted += 1;
+      options.onNaiveUpdate?.(structuredClone(naive));
+
+      const inputs = { topic: revSpec.topic, audience };
+      const depHash = computeDependencyHash("node-outline", inputs);
+      // Naive mode intentionally passes an uncancelled AbortController unless outer demo is cancelled.
+      const uncancelled = new AbortController();
+      const onOuterAbort = () => uncancelled.abort("cancelled");
+      outerSignal?.addEventListener("abort", onOuterAbort, { once: true });
+
+      let streamedText = "";
+      try {
+        const result = await executor(
+          "node-outline",
+          {
+            nodeId: "node-outline",
+            inputs,
+            depHash,
+            generation: revSpec.rev,
+            chunkDelayMs: revSpec.chunkDelayMs,
+            onChunk: (chunkText) => {
+              streamedText += chunkText;
+            },
+          },
+          uncancelled.signal
+        );
+        if (outerSignal?.aborted) return;
+        const text = typeof result === "string" ? result : String(result?.text ?? streamedText);
+        const stale = revSpec.rev < naiveDispatchedRev || revSpec.rev < naiveHighestAppliedRev;
+        naive.completedCount += 1;
+        if (stale) {
+          naive.staleWrites += 1;
+        }
+        naiveHighestAppliedRev = Math.max(naiveHighestAppliedRev, revSpec.rev);
+        naive.finalRev = revSpec.rev;
+        naive.finalOutput = text;
+        naive.domCorrupted = naive.finalRev !== expectedRev || naive.staleWrites > 0;
+        naive.writes.push({
+          rev: revSpec.rev,
+          topic: revSpec.topic,
+          writtenAtMs: Math.max(0, Date.now() - startedAt),
+          stale,
+          expectedRev: naiveDispatchedRev,
+          outputPreview: previewOutput(text),
+        });
+        options.onNaiveUpdate?.(structuredClone(naive));
+      } catch {
+        // Ignore outer cancellation.
+      } finally {
+        outerSignal?.removeEventListener("abort", onOuterAbort);
+      }
+    })();
+
+    const controlledTask = (async () => {
+      try {
+        await sleepWithSignal(revSpec.delayOffsetMs, outerSignal);
+      } catch {
+        return;
+      }
+      if (outerSignal?.aborted) return;
+
+      controlledDispatchedRev = Math.max(controlledDispatchedRev, revSpec.rev);
+      controlled.requestsStarted += 1;
+      options.onControlledUpdate?.(structuredClone(controlled));
+
+      const res = await controlledScheduler.runNode(
+        "node-outline",
+        { topic: revSpec.topic, audience },
+        {
+          generation: revSpec.rev,
+          bypassCache: true,
+          chunkDelayMs: revSpec.chunkDelayMs,
+          signal: outerSignal,
+        }
+      );
+
+      controlled.abortsIssued = controlledScheduler.getSnapshot().metrics.abortedCount;
+      if (res.status === "completed") {
+        const stale =
+          revSpec.rev < controlledDispatchedRev || revSpec.rev < controlledHighestAppliedRev;
+        controlled.completedCount += 1;
+        if (stale) {
+          controlled.staleWrites += 1;
+        }
+        controlledHighestAppliedRev = Math.max(controlledHighestAppliedRev, revSpec.rev);
+        controlled.finalRev = revSpec.rev;
+        controlled.finalOutput = res.output;
+        controlled.domCorrupted = controlled.finalRev !== expectedRev || controlled.staleWrites > 0;
+        controlled.writes.push({
+          rev: revSpec.rev,
+          topic: revSpec.topic,
+          writtenAtMs: Math.max(0, Date.now() - startedAt),
+          stale,
+          expectedRev: controlledDispatchedRev,
+          outputPreview: previewOutput(res.output),
+        });
+      }
+      options.onControlledUpdate?.(structuredClone(controlled));
+    })();
+
+    naivePromises.push(naiveTask);
+    controlledPromises.push(controlledTask);
+  }
+
+  await Promise.all([...naivePromises, ...controlledPromises]);
+
+  const controlledSnap = controlledScheduler.getSnapshot();
+  controlled.abortsIssued = controlledSnap.metrics.abortedCount;
+  naive.domCorrupted = naive.finalRev !== expectedRev || naive.staleWrites > 0;
+  controlled.domCorrupted = controlled.finalRev !== expectedRev || controlled.staleWrites > 0;
+
+  return {
+    revisions,
+    naive: structuredClone(naive),
+    controlled: structuredClone(controlled),
+    staleWritesAvoided: Math.max(0, naive.staleWrites - controlled.staleWrites),
+    durationMs: Math.max(0, Date.now() - startedAt),
+  };
+}
+
+/**
+ * Torture-tests rapid burst edits (default: 20 edits over 300ms), accounting for
+ * total requests started, aborts issued, and stale DOM writes avoided.
+ * @param {import("./signal-dag.d.ts").AbortStormOptions} [options]
+ * @returns {Promise<import("./signal-dag.d.ts").RaceComparisonResult>}
+ */
+export function runAbortStorm(options = {}) {
+  const revisions = buildAbortStormRevisions({
+    count: options.count ?? 20,
+    windowMs: options.windowMs ?? 300,
+    maxChunkDelayMs: options.maxChunkDelayMs ?? 45,
+    minChunkDelayMs: options.minChunkDelayMs ?? 5,
+  });
+  return runNaiveVsControlledComparison({
+    revisions,
+    audience: options.audience,
+    constraints: options.constraints,
+    executor: options.executor,
+    onNaiveUpdate: options.onNaiveUpdate,
+    onControlledUpdate: options.onControlledUpdate,
+    signal: options.signal,
+  });
 }
